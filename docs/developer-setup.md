@@ -5,8 +5,9 @@
 | Requirement | Notes |
 |---|---|
 | JDK 21 | Gradle toolchain |
+| Gradle 9.9.3 | wrapper included — `./gradlew` |
 | PostgreSQL 16 | shared `ccedb` — **must already contain the schema** (see below) |
-| `cce-common-util` | checked out as a sibling directory — wired in as a composite build |
+| `cce-common-util` | checked out as a sibling directory, on the same release line (`release-2.1.0`) — wired in as a composite build |
 
 This service **owns no tables and runs no migrations**, so it cannot bring up its own schema. Start
 the Protocol Service and then the Matcher Service against an empty `ccedb` first; both apply their
