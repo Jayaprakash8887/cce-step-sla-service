@@ -1,9 +1,9 @@
 plugins {
     id 'java'
-    id 'org.springframework.boot' version '3.4.2'
+    id 'org.springframework.boot' version '4.0.10'
     id 'io.spring.dependency-management' version '1.1.7'
     id 'jacoco'
-    id 'org.sonarqube' version '6.3.1.5724'
+    id 'org.sonarqube' version '7.6.0.18749'
 }
 
 group = 'org.openphc.cce'
@@ -30,9 +30,9 @@ dependencies {
     implementation 'org.openphc.cce:cce-common-util'
 
     // Spring Boot starters.
-    // starter-web serves actuator's /actuator/health (container HEALTHCHECK and Kubernetes probes) and
+    // starter-webmvc serves actuator's /actuator/health (container HEALTHCHECK and Kubernetes probes) and
     // /actuator/prometheus. There is no application API.
-    implementation 'org.springframework.boot:spring-boot-starter-web'
+    implementation 'org.springframework.boot:spring-boot-starter-webmvc'
     implementation 'org.springframework.boot:spring-boot-starter-data-jpa'
     implementation 'org.springframework.boot:spring-boot-starter-actuator'
 
@@ -54,6 +54,8 @@ dependencies {
 
     // Testing
     testImplementation 'org.springframework.boot:spring-boot-starter-test'
+    // Gradle 9 no longer puts the JUnit Platform launcher on the test classpath itself.
+    testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
     testCompileOnly 'org.projectlombok:lombok'
     testAnnotationProcessor 'org.projectlombok:lombok'
 
