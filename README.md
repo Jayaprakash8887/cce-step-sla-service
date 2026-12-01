@@ -16,7 +16,7 @@ completions.
 > [Architecture — Operational prerequisite](docs/architecture-overview.md#operational-prerequisite--event-replay).
 > Runbook: [Deployment Guide](docs/deployment-guide.md#event-replay--sequencing-the-two-services).
 
-**Port** `8092` · **Java** 21 · **Spring Boot** 4.0.10 · **Jackson** 3 · **Version** 2.0.0
+**Port** `8092` · **Java** 21 · **Spring Boot** 4.2.0 · **Jackson** 3 · **Version** 2.0.0
 
 ## Quick Start
 
