@@ -25,35 +25,6 @@ fail fast against a `ccedb` the other two services have not yet migrated. Orderi
 > writing `MET_CONDITION_REACHED` rows — which it should be regardless, since both services writing
 > `sla_status` is exactly what the 2.0.0 split ended.
 
-> **Upgrading to the `OVERDUE_CONDITION_REACHED` release: same order. This service first, then the
-> Matcher.** The Matcher's `V9` migration admits a fourth `transition_type`, and the Matcher then writes
-> it for work recorded late but by the missed date. An older Step SLA Service cannot read that value.
->
-> **Rolling back.** Once the Matcher has written even one `OVERDUE_CONDITION_REACHED` row, an older
-> Step SLA Service cannot run against the table:
->
-> - Once such a row is due, the fetch fails on it every cycle. The row is never backed off, because the
->   fetch fails before the row is taken. All SLA evaluation stops.
-> - Marking the rows processed is not enough. Reading a step's thresholds (done when its deviation is
->   checked for alerts) loads all of the step's rows, processed ones too, and fails the same way.
->
-> So, to roll back:
->
-> 1. Roll the Matcher back first, so it writes no new rows.
-> 2. Straight after, delete the rows:
->    ```sql
->    DELETE FROM step_sla_state_transition WHERE transition_type = 'OVERDUE_CONDITION_REACHED';
->    ```
-> 3. Roll this service back.
->
-> What the delete loses:
->
-> - A processed row has already done its work. The step keeps its verdict and its history row.
-> - An unprocessed row would have revised a `MISSED` step to `OVERDUE`. That step stays `MISSED`.
->   Rolling forward again does not bring the row back.
->
-> Leave `V9`'s check constraint in place. It only admits the value; it does not need it.
-
 ## Requirements
 
 | Component | Requirement |

@@ -93,9 +93,7 @@ public class DeviationIntelligenceEvaluator {
     private int evaluateOne(UUID deviationId) {
         Optional<Deviation> deviation = deviationRepository.findById(deviationId);
         if (deviation.isEmpty()) {
-            // Gone before it was read. Either the batch's commit failed after the ids were collected, or
-            // another replica has already withdrawn it: a late-arriving event showed the work was done in
-            // time. Either way there is nothing to alert on.
+            // Only reachable if the batch's commit failed after the ids were collected.
             log.warn("Deviation {} not found — its intelligence actions are not evaluated", deviationId);
             return 0;
         }
