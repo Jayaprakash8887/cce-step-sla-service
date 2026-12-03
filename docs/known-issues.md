@@ -1,6 +1,6 @@
 # Known Issues — Step SLA Service
 
-Known limits of this service that are not planned for a fix, and two in the Matcher Service that come
+Known limits of this service that are not planned for a fix, and one in the Matcher Service that comes
 from the same late-arriving events. Each one says when it happens, what you see, and why it stays.
 
 ## 1. A late-arriving event does not change an SLA verdict
@@ -56,47 +56,19 @@ correct the alert either.
 **What you see.** The deviations stay in `deviation` and in analytics. Their alerts stay in
 `intelligence_event_log`, and are not followed by any correction.
 
-## 3. An order violation is not recorded once a newer visit has opened (Matcher Service)
-
-**What happens.** The Matcher Service records an `ORDER_VIOLATION` when a step was done before a step
-that must come first. If the first step's event arrives late, Matcher checks again when it lands, using
-the clinical times. But when the first step is in a repeating group (for example a visit), Matcher only
-looks at the group's latest cycle. If a newer cycle has opened by the time the late event lands, the
-violation is not recorded.
-
-**Example.**
-
-- The protocol has a repeating visit group with a prescription step. A treatment step outside the group
-  must come after the prescription.
-- In visit 1, the prescription is not recorded in time. It becomes `MISSED`.
-- The treatment is completed at 15:00. A `MISSED` prescription counts as settled, so there is no
-  violation yet.
-- Visit 2 opens.
-- Visit 1's prescription event arrives late. Its clinical time is 16:00, after the treatment.
-- The treatment was done before the prescription, so this is an order violation. But Matcher now looks
-  only at visit 2's prescription. No `ORDER_VIOLATION` is recorded.
-
-If the late event had landed before visit 2 opened, the violation would have been recorded.
-
-**When it happens.** Only when all of these are true:
-
-- the step that must come first is in a repeating group;
-- its event arrives late, after a newer cycle of that group has opened;
-- both steps carry a clinical time with a time of day.
-
-**What you see.** No `ORDER_VIOLATION` for that treatment, and no alert for it.
-
-**Why it stays.** A fix would need Matcher to know which cycle was the latest when the treatment was
-completed. Nothing stores that today. This is a corner case, so it was left as it is.
-
-## 4. A false order violation stays when events arrive in the reverse order (Matcher Service)
+## 3. Order violations follow the order events reach CCE (Matcher Service)
 
 **What happens.** The Matcher Service records an `ORDER_VIOLATION` when a step is completed while a step
-that must come first is still outstanding. It decides from the events it has received so far. If the
-two events arrive in the reverse order, the violation is recorded. When the first step's event lands
-later, with a clinical time showing it was done first, the violation is not withdrawn.
+that must come first is still outstanding. It decides at once, from the order the events reached CCE.
+It does not compare clinical times. The earlier step's event may come much later, or never, and the
+violation cannot wait for it.
 
-**Example.**
+This has two effects:
+
+- Steps done in the right order, but delivered the other way round, get a violation. It stays.
+- Steps done out of order, but delivered in the right order, get no violation.
+
+**Example 1: a false violation that stays.**
 
 - Vitals must come before the review.
 - A nurse takes the vitals at 09:00. The doctor does the review at 09:05.
@@ -105,13 +77,20 @@ later, with a clinical time showing it was done first, the violation is not with
 - The vitals' event is delivered later. Its clinical time, 09:00, shows the vitals were taken first.
 - The `ORDER_VIOLATION` stays, and so does any alert it raised.
 
-When the events arrive in the order the work was done, there is no false violation.
+**Example 2: a violation that is not seen.**
 
-**When it happens.** When the step that must come first has its event delivered after the later step's
-event: an offline facility, a replay or back-fill, or two systems sending at different speeds.
+- The doctor does the review at 09:05. A nurse takes the vitals at 09:10, after the review.
+- The vitals' event is delivered first, then the review's.
+- When the review arrives, the vitals are already completed. No `ORDER_VIOLATION` is recorded.
 
-**What you see.** An `ORDER_VIOLATION` on the later step, and its alert, although the steps were done in
-the right order.
+**When it happens.** When events are not delivered in the order the work was done: an offline facility,
+a replay or back-fill, or two systems sending at different speeds. When events arrive in the order the
+work was done, the result is right.
 
-**Why it stays.** A fix was considered: withdraw the violation when the late event shows the order was
-right. It was set aside together with issue 1, because both would let a recorded deviation be taken back.
+**What you see.** An `ORDER_VIOLATION`, and its alert, on steps done in the right order (example 1). No
+`ORDER_VIOLATION` on steps done out of order (example 2).
+
+**Why it stays.** Judging order by clinical time was tried and set aside. A violation must be raised when
+the later step's event arrives, and the earlier step's clinical time is not known then. Withdrawing a
+violation later was set aside together with issue 1, because both would let a recorded deviation be
+taken back.
