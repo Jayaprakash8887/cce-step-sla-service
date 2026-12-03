@@ -422,6 +422,7 @@ The cost is that a deviation and its alert no longer commit together:
 | `cce.sla.transitions.due` | gauge | rows the next cycle would fetch: unprocessed, with `next_attempt_at` already passed — the primary health signal |
 | `cce.sla.transitions.applied` | counter | `sla_status` writes that advanced a step — a breach, or a completion confirmed `MET` |
 | `cce.sla.transitions.skipped` | counter | rows that asked for a verdict and got none — an optional step's schedule predating the mandatory-only rule, or a step already settled. An anomaly signal, so it sits near zero. Not counted: a deadline row consumed for the ordinary reason (the work beat its threshold), and an `OVERDUE_CONDITION_REACHED` row for a step already `OVERDUE` (the usual late completion) |
+| `cce.sla.verdicts.revised` | counter | breaches undone by a late-arriving event: a step `OVERDUE` or `MISSED` revised to `MET`, or `MISSED` revised to `OVERDUE`, because its `completed_at` shows the work was done in time. One per revised step. No tags. Not counted in `applied` |
 | `cce.sla.evaluator.cycles` | counter | polling cycles run |
 | `cce.sla.evaluator.batches.failed` | counter | batches that rolled back and were backed off |
 | `cce.sla.intelligence.failed` | counter | recorded deviations whose intelligence actions could not be evaluated ([§5](#5-intelligence-on-deviation)) |
