@@ -1,7 +1,7 @@
 # Known Issues — Step SLA Service
 
-Known limits of this service that are not planned for a fix, and one in the Matcher Service that
-affects the same late-arriving events. Each one says when it happens, what you see, and why it stays.
+Known limits of this service that are not planned for a fix, and two in the Matcher Service that come
+from the same late-arriving events. Each one says when it happens, what you see, and why it stays.
 
 ## 1. A late-arriving event does not change an SLA verdict
 
@@ -88,3 +88,30 @@ If the late event had landed before visit 2 opened, the violation would have bee
 
 **Why it stays.** A fix would need Matcher to know which cycle was the latest when the treatment was
 completed. Nothing stores that today. This is a corner case, so it was left as it is.
+
+## 4. A false order violation stays when events arrive in the reverse order (Matcher Service)
+
+**What happens.** The Matcher Service records an `ORDER_VIOLATION` when a step is completed while a step
+that must come first is still outstanding. It decides from the events it has received so far. If the
+two events arrive in the reverse order, the violation is recorded. When the first step's event lands
+later, with a clinical time showing it was done first, the violation is not withdrawn.
+
+**Example.**
+
+- Vitals must come before the review.
+- A nurse takes the vitals at 09:00. The doctor does the review at 09:05.
+- The review's event is delivered first. The vitals are still outstanding, so Matcher records an
+  `ORDER_VIOLATION` on the review, naming the vitals.
+- The vitals' event is delivered later. Its clinical time, 09:00, shows the vitals were taken first.
+- The `ORDER_VIOLATION` stays, and so does any alert it raised.
+
+When the events arrive in the order the work was done, there is no false violation.
+
+**When it happens.** When the step that must come first has its event delivered after the later step's
+event: an offline facility, a replay or back-fill, or two systems sending at different speeds.
+
+**What you see.** An `ORDER_VIOLATION` on the later step, and its alert, although the steps were done in
+the right order.
+
+**Why it stays.** A fix was considered: withdraw the violation when the late event shows the order was
+right. It was set aside together with issue 1, because both would let a recorded deviation be taken back.
