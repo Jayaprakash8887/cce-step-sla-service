@@ -19,6 +19,7 @@ import org.openphc.cce.common.repository.StepInstanceRepository;
 import org.openphc.cce.common.deviation.DeviationRecorder;
 import org.openphc.cce.common.deviation.DeviationRecorder.PendingDeviation;
 import org.openphc.cce.common.history.StateTransitionHistoryWriter;
+import org.openphc.cce.common.sla.SlaThresholdReader;
 import org.openphc.cce.sla.domain.repository.SlaTransitionFetchRepository;
 import org.springframework.data.domain.Limit;
 
@@ -44,6 +45,7 @@ class SlaTransitionApplierTest {
     @Mock private StepInstanceRepository stepInstanceRepository;
     @Mock private DeviationRecorder deviationRecorder;
     @Mock private StateTransitionHistoryWriter stateTransitionHistoryWriter;
+    @Mock private SlaThresholdReader slaThresholdReader;
 
     private SlaTransitionApplier applier;
     private final OffsetDateTime now = OffsetDateTime.now(ZoneOffset.UTC);
@@ -51,7 +53,7 @@ class SlaTransitionApplierTest {
     @BeforeEach
     void setUp() {
         applier = new SlaTransitionApplier(transitionRepository, stepInstanceRepository,
-                deviationRecorder, stateTransitionHistoryWriter,
+                deviationRecorder, stateTransitionHistoryWriter, slaThresholdReader,
                 "test-instance", 100, 3600, new SimpleMeterRegistry());
     }
 
@@ -356,18 +358,17 @@ class SlaTransitionApplierTest {
         }
 
         @Test
-        void anAlreadyJudgedStepIsRefusedRatherThanRelabelled() {
-            // Timeliness is settled once decided: a step some deadline already judged must not be told
-            // retrospectively that it was on time.
-            StepInstance step = step(StepStatus.COMPLETED, SlaStatus.OVERDUE, "must", now.minusHours(3));
+        void anAlreadyMetStepIsNotJudgedAgain() {
+            StepInstance step = step(StepStatus.COMPLETED, SlaStatus.MET, "must", now.minusHours(3));
             step.setDueDate(now.plusDays(4));
             StepSlaStateTransition transition = transitionFor(step, SlaTransitionType.MET_CONDITION_REACHED, now.minusHours(3));
             fetch(transition);
 
             applier.fetchAndApply(new ArrayList<>(), new ArrayList<>());
 
-            assertEquals(SlaStatus.OVERDUE, step.getSlaStatus());
+            assertEquals(SlaStatus.MET, step.getSlaStatus());
             verify(stateTransitionHistoryWriter, never()).recordStepInstanceTransition(any(), any());
+            verify(deviationRecorder, never()).withdrawDeviations(any(), any(), any());
             assertTrue(transition.isProcessed());
         }
 
@@ -417,6 +418,193 @@ class SlaTransitionApplierTest {
         }
     }
 
+    // ── an event delivered after its deadline had been judged ──
+
+    @Nested
+    class LateArrivingEvidence {
+
+        @Test
+        void aStepMissedForWantOfItsEvent_recordedOnTime_isRevisedToMetAndItsDeviationsWithdrawn() {
+            // Vitals taken 5 minutes after check-in (due after 10), the event delivered ten days later:
+            // both deadlines fell with nothing recorded, so the step went OVERDUE then MISSED. Matcher
+            // wrote its MET row when the event landed; the clinical time is the better evidence.
+            OffsetDateTime due = now.minusDays(10);
+            StepInstance step = step(StepStatus.COMPLETED, SlaStatus.MISSED, "must", due.minusMinutes(5));
+            step.setDueDate(due);
+            StepSlaStateTransition transition = transitionFor(step, SlaTransitionType.MET_CONDITION_REACHED,
+                    due.minusMinutes(5));
+            fetch(transition);
+            List<UUID> recorded = new ArrayList<>();
+
+            applier.fetchAndApply(new ArrayList<>(), recorded);
+
+            assertEquals(SlaStatus.MET, step.getSlaStatus());
+            verify(stepInstanceRepository).save(step);
+            verify(stateTransitionHistoryWriter).recordStepInstanceTransition(eq(step), any());
+            verify(deviationRecorder).withdrawDeviations(eq(step),
+                    eq(List.of(DeviationType.OVERDUE, DeviationType.MISSED)), anyString());
+            // The revision raises no deviation, so no intelligence action either.
+            assertDeviationsRecorded();
+            assertTrue(recorded.isEmpty());
+            assertTrue(transition.isProcessed());
+        }
+
+        @Test
+        void aStepOverdueForWantOfItsEvent_recordedOnTime_isRevisedToMet() {
+            OffsetDateTime due = now.minusHours(2);
+            StepInstance step = step(StepStatus.COMPLETED, SlaStatus.OVERDUE, "must", due.minusMinutes(30));
+            step.setDueDate(due);
+            fetch(transitionFor(step, SlaTransitionType.MET_CONDITION_REACHED, due.minusMinutes(30)));
+
+            applier.fetchAndApply(new ArrayList<>(), new ArrayList<>());
+
+            assertEquals(SlaStatus.MET, step.getSlaStatus());
+            verify(deviationRecorder).withdrawDeviations(eq(step),
+                    eq(List.of(DeviationType.OVERDUE, DeviationType.MISSED)), anyString());
+        }
+
+        @Test
+        void aStepMissedForWantOfItsEvent_recordedLateButBeforeTheMissedDate_isRevisedToOverdue() {
+            OffsetDateTime due = now.minusDays(10);
+            OffsetDateTime missed = due.plusDays(1);
+            StepInstance step = step(StepStatus.COMPLETED, SlaStatus.MISSED, "must", due.plusHours(3));
+            step.setDueDate(due);
+            when(slaThresholdReader.getThresholds(step.getId()))
+                    .thenReturn(new SlaThresholdReader.SlaThresholds(due, missed));
+            when(deviationRecorder.findDeviations(step, List.of(DeviationType.OVERDUE)))
+                    .thenReturn(List.of(Deviation.builder().id(UUID.randomUUID()).build()));
+            StepSlaStateTransition transition = transitionFor(step, SlaTransitionType.OVERDUE_CONDITION_REACHED,
+                    due.plusHours(3));
+            fetch(transition);
+
+            applier.fetchAndApply(new ArrayList<>(), new ArrayList<>());
+
+            assertEquals(SlaStatus.OVERDUE, step.getSlaStatus());
+            verify(stateTransitionHistoryWriter).recordStepInstanceTransition(eq(step), any());
+            verify(deviationRecorder).withdrawDeviations(eq(step), eq(List.of(DeviationType.MISSED)), anyString());
+            // Its OVERDUE deviation, from the due-date row, stays and is not recorded twice.
+            assertDeviationsRecorded();
+            assertTrue(transition.isProcessed());
+        }
+
+        @Test
+        void aRevisionToOverdue_recordsTheOverdueDeviationShouldItBeAbsent() {
+            OffsetDateTime due = now.minusDays(10);
+            StepInstance step = step(StepStatus.COMPLETED, SlaStatus.MISSED, "must", due.plusHours(3));
+            step.setDueDate(due);
+            when(slaThresholdReader.getThresholds(step.getId()))
+                    .thenReturn(new SlaThresholdReader.SlaThresholds(due, due.plusDays(1)));
+            when(deviationRecorder.findDeviations(step, List.of(DeviationType.OVERDUE))).thenReturn(List.of());
+            fetch(transitionFor(step, SlaTransitionType.OVERDUE_CONDITION_REACHED, due.plusHours(3)));
+
+            applier.fetchAndApply(new ArrayList<>(), new ArrayList<>());
+
+            assertEquals(SlaStatus.OVERDUE, step.getSlaStatus());
+            assertDeviationsRecorded(new PendingDeviation(step, DeviationType.OVERDUE));
+        }
+
+        @Test
+        void theOverdueConditionLeavesAStepNotYetJudgedToItsDueDateRow() {
+            // One breach, one row: the due-date row breaches on the same completed_at.
+            OffsetDateTime due = now.minusHours(5);
+            StepInstance step = step(StepStatus.COMPLETED, null, "must", due.plusHours(1));
+            step.setDueDate(due);
+            when(slaThresholdReader.getThresholds(step.getId()))
+                    .thenReturn(new SlaThresholdReader.SlaThresholds(due, due.plusDays(1)));
+            StepSlaStateTransition transition = transitionFor(step, SlaTransitionType.OVERDUE_CONDITION_REACHED,
+                    due.plusHours(1));
+            fetch(transition);
+
+            applier.fetchAndApply(new ArrayList<>(), new ArrayList<>());
+
+            assertNull(step.getSlaStatus());
+            assertDeviationsRecorded();
+            verify(deviationRecorder, never()).withdrawDeviations(any(), any(), any());
+            assertTrue(transition.isProcessed());
+        }
+
+        @Test
+        void theOverdueConditionLeavesAnOverdueStepAsItIs() {
+            OffsetDateTime due = now.minusDays(3);
+            StepInstance step = step(StepStatus.COMPLETED, SlaStatus.OVERDUE, "must", due.plusHours(1));
+            step.setDueDate(due);
+            when(slaThresholdReader.getThresholds(step.getId()))
+                    .thenReturn(new SlaThresholdReader.SlaThresholds(due, due.plusDays(1)));
+            fetch(transitionFor(step, SlaTransitionType.OVERDUE_CONDITION_REACHED, due.plusHours(1)));
+
+            applier.fetchAndApply(new ArrayList<>(), new ArrayList<>());
+
+            assertEquals(SlaStatus.OVERDUE, step.getSlaStatus());
+            verify(stepInstanceRepository, never()).save(any());
+            verify(deviationRecorder, never()).withdrawDeviations(any(), any(), any());
+        }
+
+        @Test
+        void workRecordedAfterTheMissedDateStaysMissed() {
+            // The row is judged from the step, not taken on its word.
+            OffsetDateTime due = now.minusDays(10);
+            StepInstance step = step(StepStatus.COMPLETED, SlaStatus.MISSED, "must", due.plusDays(2));
+            step.setDueDate(due);
+            when(slaThresholdReader.getThresholds(step.getId()))
+                    .thenReturn(new SlaThresholdReader.SlaThresholds(due, due.plusDays(1)));
+            fetch(transitionFor(step, SlaTransitionType.OVERDUE_CONDITION_REACHED, due.plusDays(2)));
+
+            applier.fetchAndApply(new ArrayList<>(), new ArrayList<>());
+
+            assertEquals(SlaStatus.MISSED, step.getSlaStatus());
+            verify(deviationRecorder, never()).withdrawDeviations(any(), any(), any());
+        }
+
+        @Test
+        void aStepRecordedLateIsNotRevisedToMet() {
+            // completed_at after the due date: the MET row's question has the answer "no".
+            OffsetDateTime due = now.minusDays(10);
+            StepInstance step = step(StepStatus.COMPLETED, SlaStatus.MISSED, "must", due.plusMinutes(1));
+            step.setDueDate(due);
+            fetch(transitionFor(step, SlaTransitionType.MET_CONDITION_REACHED, due.plusMinutes(1)));
+
+            applier.fetchAndApply(new ArrayList<>(), new ArrayList<>());
+
+            assertEquals(SlaStatus.MISSED, step.getSlaStatus());
+            verify(deviationRecorder, never()).withdrawDeviations(any(), any(), any());
+        }
+
+        @Test
+        void aDeviationWithdrawnInTheSameBatchIsNotRecordedByItsCommit() {
+            // Only an inconsistent schedule gets here — a missed date earlier than the step's own due
+            // date — but the batch must not insert a deviation its own revision has just withdrawn.
+            OffsetDateTime completedAt = now.minusDays(2);
+            StepInstance step = step(StepStatus.COMPLETED, null, "must", completedAt);
+            StepSlaStateTransition missedRow = StepSlaStateTransition.builder().id(UUID.randomUUID())
+                    .stepInstance(step).transitionType(SlaTransitionType.MISSED_DATE_REACHED)
+                    .processBy(completedAt.minusMinutes(1)).nextAttemptAt(completedAt.minusMinutes(1)).build();
+            step.setDueDate(completedAt.plusHours(1));
+            StepSlaStateTransition metRow = transitionFor(step, SlaTransitionType.MET_CONDITION_REACHED, completedAt);
+            when(transitionRepository.fetchTransitions(any(), any())).thenReturn(List.of(missedRow, metRow));
+
+            applier.fetchAndApply(new ArrayList<>(), new ArrayList<>());
+
+            assertEquals(SlaStatus.MET, step.getSlaStatus());
+            assertDeviationsRecorded();
+        }
+
+        @Test
+        void aRevisedStepIsNotBreachedAgainByItsRemainingRows() {
+            // completed_at never changes, so a deadline row applied after the revision — a retry, or one
+            // that was backed off — finds the work recorded in time and records nothing.
+            OffsetDateTime due = now.minusDays(10);
+            StepInstance step = step(StepStatus.COMPLETED, SlaStatus.MET, "must", due.minusMinutes(5));
+            StepSlaStateTransition missedRow = transitionFor(step, SlaTransitionType.MISSED_DATE_REACHED, due.plusDays(1));
+            fetch(missedRow);
+
+            applier.fetchAndApply(new ArrayList<>(), new ArrayList<>());
+
+            assertEquals(SlaStatus.MET, step.getSlaStatus());
+            assertDeviationsRecorded();
+            assertTrue(missedRow.isProcessed());
+        }
+    }
+
     @Nested
     class BatchCapacity {
 
@@ -452,7 +640,7 @@ class SlaTransitionApplierTest {
 
         private SlaTransitionApplier applierWithBatchSize(int batchSize) {
             return new SlaTransitionApplier(transitionRepository, stepInstanceRepository,
-                    deviationRecorder, stateTransitionHistoryWriter,
+                    deviationRecorder, stateTransitionHistoryWriter, slaThresholdReader,
                     "test-instance", batchSize, 3600, new SimpleMeterRegistry());
         }
     }

@@ -5,6 +5,7 @@ import io.micrometer.core.instrument.MeterRegistry;
 import org.openphc.cce.common.entity.Deviation;
 import org.openphc.cce.common.entity.StepInstance;
 import org.openphc.cce.common.entity.StepSlaStateTransition;
+import org.openphc.cce.common.enums.DeviationType;
 import org.openphc.cce.common.enums.SlaStatus;
 import org.openphc.cce.common.enums.SlaTransitionType;
 import org.openphc.cce.common.enums.StepStatus;
@@ -13,6 +14,7 @@ import org.openphc.cce.common.support.RequiredBehavior;
 import org.openphc.cce.common.deviation.DeviationRecorder;
 import org.openphc.cce.common.deviation.DeviationRecorder.PendingDeviation;
 import org.openphc.cce.common.history.StateTransitionHistoryWriter;
+import org.openphc.cce.common.sla.SlaThresholdReader;
 import org.openphc.cce.sla.domain.repository.SlaTransitionFetchRepository;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -26,6 +28,7 @@ import java.time.Duration;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.List;
 import java.util.UUID;
 
@@ -105,12 +108,37 @@ import java.util.UUID;
  *       <td>{@code MISSED} + {@code MISSED} deviation</td></tr>
  *   <tr><td>{@code MISSED_DATE_REACHED}</td><td>{@code completed_at <= process_by}</td>
  *       <td>consume — this threshold was not breached, and the due-date row already had its say</td></tr>
- *   <tr><td>{@code MET_CONDITION_REACHED}</td><td>{@code completed_at <= due_date}</td>
+ *   <tr><td>{@code MET_CONDITION_REACHED}</td><td>{@code completed_at <= due_date}, not yet judged</td>
  *       <td>{@code MET}, no deviation — there is nothing deviant about work done on time</td></tr>
+ *   <tr><td>{@code MET_CONDITION_REACHED}</td><td>{@code completed_at <= due_date}, already
+ *       {@code OVERDUE} or {@code MISSED}</td>
+ *       <td>revise to {@code MET}, withdraw the {@code OVERDUE} and {@code MISSED} deviations — the
+ *       deadlines fell before the event arrived (see <em>Late-arriving evidence</em>)</td></tr>
  *   <tr><td>{@code MET_CONDITION_REACHED}</td><td>anything else</td>
  *       <td>consume — the step no longer reads as on time; the judgement is made here, from the step,
  *       not taken on the row's word</td></tr>
+ *   <tr><td>{@code OVERDUE_CONDITION_REACHED}</td><td>{@code due_date < completed_at <= missed date},
+ *       already {@code MISSED}</td>
+ *       <td>revise to {@code OVERDUE}, withdraw the {@code MISSED} deviation (and record the
+ *       {@code OVERDUE} one should it be absent)</td></tr>
+ *   <tr><td>{@code OVERDUE_CONDITION_REACHED}</td><td>anything else</td>
+ *       <td>consume — a step not yet judged is the due-date row's to breach, and one already
+ *       {@code OVERDUE} is already right</td></tr>
  * </table>
+ *
+ * <h2>Late-arriving evidence</h2>
+ * A deadline is judged when it falls, from what has been recorded by then; an event delivered after
+ * that — a facility that was offline, a replay, a back-fill — cannot have been seen. When it does arrive
+ * its clinical time is the better evidence, and deadlines are judged by when the work happened, not by
+ * when its event arrived. So a breach reached for want of an event is revised once the event shows the
+ * work was done in time: to {@code MET} by the step's {@code MET_CONDITION_REACHED} row, to
+ * {@code OVERDUE} (from {@code MISSED}) by its {@code OVERDUE_CONDITION_REACHED} row — both written by
+ * Matcher when the completing event lands. The deviations the revised verdict no longer supports are
+ * withdrawn in the same transaction (deleted — see {@link DeviationRecorder#withdrawDeviation}); the
+ * revision is recorded in {@code step_instance_history}. An intelligence action a withdrawn deviation
+ * already raised is not recalled, and the revision raises none. This is the one path that moves
+ * {@code sla_status} backwards, and it is driven only by a {@code completed_at} that never changes once
+ * written — so a revised verdict cannot be revised again.
  *
  * <p>Every threshold is inclusive: work recorded at the threshold instant itself met it. A zero-offset
  * successor is due at its prerequisite's {@code completed_at}, so one encounter completing both lands
@@ -162,16 +190,19 @@ public class SlaTransitionApplier {
     private final StepInstanceRepository stepInstanceRepository;
     private final DeviationRecorder deviationRecorder;
     private final StateTransitionHistoryWriter stateTransitionHistoryWriter;
+    private final SlaThresholdReader slaThresholdReader;
     private final String instanceId;
     private final int batchSize;
     private final Duration maxBackoff;
     private final Counter appliedCounter;
     private final Counter skippedCounter;
+    private final Counter revisedCounter;
 
     public SlaTransitionApplier(SlaTransitionFetchRepository transitionRepository,
                                 StepInstanceRepository stepInstanceRepository,
                                 DeviationRecorder deviationRecorder,
                                 StateTransitionHistoryWriter stateTransitionHistoryWriter,
+                                SlaThresholdReader slaThresholdReader,
                                 @Value("${cce.sla.instance-id:${HOSTNAME:local}}") String instanceId,
                                 @Value("${cce.sla.batch-size:100}") int batchSize,
                                 @Value("${cce.sla.max-backoff-seconds:3600}") long maxBackoffSeconds,
@@ -187,6 +218,7 @@ public class SlaTransitionApplier {
         this.stepInstanceRepository = stepInstanceRepository;
         this.deviationRecorder = deviationRecorder;
         this.stateTransitionHistoryWriter = stateTransitionHistoryWriter;
+        this.slaThresholdReader = slaThresholdReader;
         this.instanceId = instanceId;
         this.batchSize = batchSize;
         this.maxBackoff = Duration.ofSeconds(maxBackoffSeconds);
@@ -195,6 +227,9 @@ public class SlaTransitionApplier {
                 .register(meterRegistry);
         this.skippedCounter = Counter.builder("cce.sla.transitions.skipped")
                 .description("SLA transitions that reached no verdict: an optional step's stale schedule, or a step already settled")
+                .register(meterRegistry);
+        this.revisedCounter = Counter.builder("cce.sla.verdicts.revised")
+                .description("SLA breaches revised because a late-arriving event showed the work was done in time")
                 .register(meterRegistry);
     }
 
@@ -261,10 +296,14 @@ public class SlaTransitionApplier {
             return;
         }
 
-        if (transition.getTransitionType() == SlaTransitionType.MET_CONDITION_REACHED) {
-            applyOnTime(transition, step);
-        } else if (breachedThreshold(transition, step)) {
-            applyBreach(transition, step, breaches);
+        switch (transition.getTransitionType()) {
+            case MET_CONDITION_REACHED -> applyOnTime(transition, step, breaches);
+            case OVERDUE_CONDITION_REACHED -> applyLateButNotMissed(transition, step, breaches);
+            case DUE_DATE_REACHED, MISSED_DATE_REACHED -> {
+                if (breachedThreshold(transition, step)) {
+                    applyBreach(transition, step, breaches);
+                }
+            }
         }
         // A deadline that was kept records nothing: the step's own MET row carries that verdict, and
         // beating the missed date says only that the step was not written off. Such a row falls
@@ -297,14 +336,24 @@ public class SlaTransitionApplier {
      * answer it.
      *
      * <p>No deviation: there is nothing deviant about work done on time.
+     *
+     * <p>A step a deadline already judged {@code OVERDUE} or {@code MISSED} is revised to {@code MET}
+     * and its breach deviations are withdrawn: the deadline fell before the event that shows the work
+     * was done in time had arrived (see <em>Late-arriving evidence</em> on the class).
      */
-    private void applyOnTime(StepSlaStateTransition transition, StepInstance step) {
+    private void applyOnTime(StepSlaStateTransition transition, StepInstance step,
+                             List<PendingDeviation> breaches) {
         if (!beatItsDueDate(step)) {
             skippedCounter.increment();
             log.warn("Step {} no longer reads as on time (stepStatus={}, completedAt={}, dueDate={}) — "
                             + "transition {} records nothing",
                     step.getId(), step.getStepStatus(), step.getCompletedAt(), step.getDueDate(),
                     transition.getId());
+            return;
+        }
+
+        if (step.getSlaStatus() == SlaStatus.OVERDUE || step.getSlaStatus() == SlaStatus.MISSED) {
+            reviseVerdict(step, SlaStatus.MET, List.of(DeviationType.OVERDUE, DeviationType.MISSED), breaches);
             return;
         }
 
@@ -316,6 +365,86 @@ public class SlaTransitionApplier {
 
         log.debug("Step {} was recorded at {}, by its due date of {} — MET",
                 step.getId(), step.getCompletedAt(), step.getDueDate());
+    }
+
+    /**
+     * The work was recorded after the due date but by the missed date: the step is {@code OVERDUE},
+     * never {@code MISSED}.
+     *
+     * <p>Only a step already written off as {@code MISSED} needs anything: the missed date fell before
+     * the event arrived. It is revised to {@code OVERDUE} and its {@code MISSED} deviation withdrawn. Its
+     * {@code OVERDUE} deviation, which the due-date row recorded on the way to {@code MISSED}, stays —
+     * and is recorded now should it somehow be absent, so the revised verdict carries its deviation like
+     * any other.
+     *
+     * <p>A step not yet judged is left to its due-date row, which breaches on this same
+     * {@code completed_at} and records the {@code OVERDUE} with its deviation — one breach, one row.
+     * One already {@code OVERDUE} is already right.
+     */
+    private void applyLateButNotMissed(StepSlaStateTransition transition, StepInstance step,
+                                       List<PendingDeviation> breaches) {
+        OffsetDateTime missedDate = slaThresholdReader.getThresholds(step.getId()).missedDate();
+        if (!lateButNotMissed(step, missedDate)) {
+            skippedCounter.increment();
+            log.warn("Step {} no longer reads as late-but-not-missed (stepStatus={}, completedAt={}, dueDate={}, "
+                            + "missedDate={}) — transition {} records nothing",
+                    step.getId(), step.getStepStatus(), step.getCompletedAt(), step.getDueDate(), missedDate,
+                    transition.getId());
+            return;
+        }
+        if (step.getSlaStatus() != SlaStatus.MISSED) {
+            skippedCounter.increment();
+            return;
+        }
+
+        reviseVerdict(step, SlaStatus.OVERDUE, List.of(DeviationType.MISSED), breaches);
+        if (deviationRecorder.findDeviations(step, List.of(DeviationType.OVERDUE)).isEmpty()) {
+            breaches.add(new PendingDeviation(step, DeviationType.OVERDUE));
+        }
+    }
+
+    /** Whether the step's own columns say the work was recorded late, but by its missed date (inclusive). */
+    private static boolean lateButNotMissed(StepInstance step, OffsetDateTime missedDate) {
+        return step.getStepStatus() == StepStatus.COMPLETED
+                && step.getCompletedAt() != null
+                && step.getDueDate() != null
+                && missedDate != null
+                && step.getCompletedAt().isAfter(step.getDueDate())
+                && !step.getCompletedAt().isAfter(missedDate);
+    }
+
+    /**
+     * Revise a breach the late-arriving evidence has overturned: write the verdict the step's
+     * {@code completed_at} supports, record it in history, and withdraw the deviations it no longer
+     * supports.
+     *
+     * <p>Deliberately not {@link #writeSlaStatus}: that is forward-only, and must stay so against rows
+     * applied out of order on a retry. This moves the status backwards, which only a completion can
+     * justify, and every caller has just checked the step's own columns for one. The step is held under
+     * the fetch's lock, as for {@link #writeSlaStatus}.
+     *
+     * <p>A deviation of a withdrawn type still pending in this batch is dropped too. That cannot arise
+     * from a consistent step — the breach and the revision read the same unchanging
+     * {@code completed_at} and contradict each other — but a withdrawn deviation must not be recorded a
+     * moment later by the same commit.
+     */
+    private void reviseVerdict(StepInstance step, SlaStatus revisedStatus, Collection<DeviationType> withdrawnTypes,
+                               List<PendingDeviation> breaches) {
+        SlaStatus previousStatus = step.getSlaStatus();
+        step.setSlaStatus(revisedStatus);
+        stepInstanceRepository.save(step);
+        stateTransitionHistoryWriter.recordStepInstanceTransition(step, OffsetDateTime.now(ZoneOffset.UTC));
+
+        breaches.removeIf(pending -> pending.step() == step && withdrawnTypes.contains(pending.deviationType()));
+        List<Deviation> withdrawn = deviationRecorder.withdrawDeviations(step, withdrawnTypes,
+                "step %s was recorded at %s: %s, not %s".formatted(
+                        step.getId(), step.getCompletedAt(), revisedStatus, previousStatus));
+
+        revisedCounter.increment();
+        log.info("Step {} (actionId={}) SLA {} -> {} — its event arrived after the deadline, but the work was "
+                        + "recorded at {} (due {}); {} deviation(s) withdrawn",
+                step.getId(), step.getActionId(), previousStatus, revisedStatus, step.getCompletedAt(),
+                step.getDueDate(), withdrawn.size());
     }
 
     /** Whether the step's own columns still say the work was recorded by its deadline (inclusive). */
@@ -344,7 +473,8 @@ public class SlaTransitionApplier {
      *
      * <p>Forward-only, by {@link SlaStatus#canReplace}: the enum holds the order, so {@code OVERDUE} can
      * never replace {@code MISSED} after rows applied out of order on a retry, and {@code MET} is written
-     * only over null, so a step already found {@code OVERDUE} cannot be relabelled as on time.
+     * only over null here. A breach that a late-arriving completion overturns is revised by
+     * {@link #reviseVerdict}, not through this method.
      *
      * <p>This check reads {@code step.getSlaStatus()} with no lock of its own, which would ordinarily be
      * a race between two replicas each holding a different row of the same step. It is safe here only

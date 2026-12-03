@@ -40,7 +40,8 @@ public interface SlaTransitionFetchRepository extends JpaRepository<StepSlaState
      * leader election are needed.
      *
      * <h2>Why the join to {@code step_instance}</h2>
-     * A step has up to three transition rows (its two thresholds and its {@code MET_CONDITION_REACHED}),
+     * A step has up to three transition rows (its two thresholds and the completion row Matcher writes
+     * when its event lands — {@code MET_CONDITION_REACHED} or {@code OVERDUE_CONDITION_REACHED}),
      * and {@code FOR UPDATE SKIP LOCKED} on {@code t} alone only protects a single row at a time — two
      * replicas can each claim a different row of the <em>same</em> step and both judge it concurrently,
      * racing on {@code step_instance.sla_status}. Fetching {@code StepInstance} in this query brings it
@@ -66,9 +67,10 @@ public interface SlaTransitionFetchRepository extends JpaRepository<StepSlaState
      * instead of reading and sorting the whole due backlog — the join makes that sort more expensive, not
      * less, so the two changes ship together.
      *
-     * <p>One query for all three transition types. {@code MET_CONDITION_REACHED} needs no predicate of
-     * its own: Matcher writes it with a {@code process_by} of the {@code completed_at} that satisfied it,
-     * so it is already past and this fetch takes it on the next cycle — which is what retired the
+     * <p>One query for every transition type. The completion rows ({@code MET_CONDITION_REACHED},
+     * {@code OVERDUE_CONDITION_REACHED}) need no predicate of their own: Matcher writes them with a
+     * {@code process_by} of the {@code completed_at} that satisfied them,
+     * so they are already past and this fetch takes them on the next cycle — which is what retired the
      * separate sweep of {@code step_instance} that used to settle {@code MET}.
      *
      * <p>The only way a transition row is fetched. There is deliberately no second path reaching rows by
