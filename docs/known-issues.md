@@ -1,7 +1,7 @@
 # Known Issues — Step SLA Service
 
-Known limits of this service that are not planned for a fix. Each one says when it happens, what you
-see, and why it stays.
+Known limits of this service that are not planned for a fix, and one in the Matcher Service that
+affects the same late-arriving events. Each one says when it happens, what you see, and why it stays.
 
 ## 1. A late-arriving event does not change an SLA verdict
 
@@ -55,3 +55,36 @@ correct the alert either.
 
 **What you see.** The deviations stay in `deviation` and in analytics. Their alerts stay in
 `intelligence_event_log`, and are not followed by any correction.
+
+## 3. An order violation is not recorded once a newer visit has opened (Matcher Service)
+
+**What happens.** The Matcher Service records an `ORDER_VIOLATION` when a step was done before a step
+that must come first. If the first step's event arrives late, Matcher checks again when it lands, using
+the clinical times. But when the first step is in a repeating group (for example a visit), Matcher only
+looks at the group's latest cycle. If a newer cycle has opened by the time the late event lands, the
+violation is not recorded.
+
+**Example.**
+
+- The protocol has a repeating visit group with a prescription step. A treatment step outside the group
+  must come after the prescription.
+- In visit 1, the prescription is not recorded in time. It becomes `MISSED`.
+- The treatment is completed at 15:00. A `MISSED` prescription counts as settled, so there is no
+  violation yet.
+- Visit 2 opens.
+- Visit 1's prescription event arrives late. Its clinical time is 16:00, after the treatment.
+- The treatment was done before the prescription, so this is an order violation. But Matcher now looks
+  only at visit 2's prescription. No `ORDER_VIOLATION` is recorded.
+
+If the late event had landed before visit 2 opened, the violation would have been recorded.
+
+**When it happens.** Only when all of these are true:
+
+- the step that must come first is in a repeating group;
+- its event arrives late, after a newer cycle of that group has opened;
+- both steps carry a clinical time with a time of day.
+
+**What you see.** No `ORDER_VIOLATION` for that treatment, and no alert for it.
+
+**Why it stays.** A fix would need Matcher to know which cycle was the latest when the treatment was
+completed. Nothing stores that today. This is a corner case, so it was left as it is.
