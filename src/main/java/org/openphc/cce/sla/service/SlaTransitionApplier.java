@@ -27,7 +27,6 @@ import org.springframework.transaction.annotation.Transactional;
 import java.time.Duration;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
-import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
 import java.util.UUID;
@@ -120,7 +119,7 @@ import java.util.UUID;
  *   <tr><td>{@code OVERDUE_CONDITION_REACHED}</td><td>{@code due_date < completed_at <= missed date},
  *       already {@code MISSED}</td>
  *       <td>revise to {@code OVERDUE}, withdraw the {@code MISSED} deviation (and record the
- *       {@code OVERDUE} one should it be absent)</td></tr>
+ *       {@code OVERDUE} one should it be absent, raising no alert for it)</td></tr>
  *   <tr><td>{@code OVERDUE_CONDITION_REACHED}</td><td>anything else</td>
  *       <td>consume — a step not yet judged is the due-date row's to breach, and one already
  *       {@code OVERDUE} is already right</td></tr>
@@ -254,15 +253,17 @@ public class SlaTransitionApplier {
      *
      * @param fetchedIds populated with the id of every row fetched, so the caller can back them off if the
      *                transaction rolls back — the list is plain memory and survives the rollback
-     * @param recordedDeviationIds populated with the id of every deviation recorded. Only meaningful once
-     *                this method has returned: after a rollback the deviations do not exist
+     * @param recordedDeviationIds populated with the id of every breach deviation recorded — the ones whose
+     *                intelligence actions are to be evaluated. A back-filled deviation is recorded but not
+     *                listed (see {@link BatchDeviations}). Only meaningful once this method has returned:
+     *                after a rollback the deviations do not exist
      * @return how many rows were fetched
      */
     @Transactional
     public int fetchAndApply(List<UUID> fetchedIds, List<UUID> recordedDeviationIds) {
         OffsetDateTime now = OffsetDateTime.now(ZoneOffset.UTC);
         List<StepSlaStateTransition> dueTransitions = transitionRepository.fetchTransitions(now, Limit.of(batchSize));
-        List<PendingDeviation> breaches = new ArrayList<>();
+        BatchDeviations deviations = new BatchDeviations();
 
         for (StepSlaStateTransition transition : dueTransitions) {
             fetchedIds.add(transition.getId());
@@ -271,15 +272,13 @@ public class SlaTransitionApplier {
                 log.error("SLA transition {} for step {} has now been attempted {} times",
                         transition.getId(), transition.getStepInstance().getId(), transition.getAttempts());
             }
-            applyTransition(transition, breaches);
+            applyTransition(transition, deviations);
         }
-        for (Deviation deviation : deviationRecorder.recordDeviations(breaches)) {
-            recordedDeviationIds.add(deviation.getId());
-        }
+        recordedDeviationIds.addAll(deviations.record(deviationRecorder));
         return dueTransitions.size();
     }
 
-    private void applyTransition(StepSlaStateTransition transition, List<PendingDeviation> breaches) {
+    private void applyTransition(StepSlaStateTransition transition, BatchDeviations deviations) {
         // Already loaded and locked by the fetch, which joins each row's step in.
         StepInstance step = transition.getStepInstance();
 
@@ -297,11 +296,11 @@ public class SlaTransitionApplier {
         }
 
         switch (transition.getTransitionType()) {
-            case MET_CONDITION_REACHED -> applyOnTime(transition, step, breaches);
-            case OVERDUE_CONDITION_REACHED -> applyLateButNotMissed(transition, step, breaches);
+            case MET_CONDITION_REACHED -> applyOnTime(transition, step, deviations);
+            case OVERDUE_CONDITION_REACHED -> applyLateButNotMissed(transition, step, deviations);
             case DUE_DATE_REACHED, MISSED_DATE_REACHED -> {
                 if (breachedThreshold(transition, step)) {
-                    applyBreach(transition, step, breaches);
+                    applyBreach(transition, step, deviations);
                 }
             }
         }
@@ -342,7 +341,7 @@ public class SlaTransitionApplier {
      * was done in time had arrived (see <em>Late-arriving evidence</em> on the class).
      */
     private void applyOnTime(StepSlaStateTransition transition, StepInstance step,
-                             List<PendingDeviation> breaches) {
+                             BatchDeviations deviations) {
         if (!beatItsDueDate(step)) {
             skippedCounter.increment();
             log.warn("Step {} no longer reads as on time (stepStatus={}, completedAt={}, dueDate={}) — "
@@ -353,7 +352,7 @@ public class SlaTransitionApplier {
         }
 
         if (step.getSlaStatus() == SlaStatus.OVERDUE || step.getSlaStatus() == SlaStatus.MISSED) {
-            reviseVerdict(step, SlaStatus.MET, List.of(DeviationType.OVERDUE, DeviationType.MISSED), breaches);
+            reviseVerdict(step, SlaStatus.MET, List.of(DeviationType.OVERDUE, DeviationType.MISSED), deviations);
             return;
         }
 
@@ -374,15 +373,18 @@ public class SlaTransitionApplier {
      * <p>Only a step already written off as {@code MISSED} needs anything: the missed date fell before
      * the event arrived. It is revised to {@code OVERDUE} and its {@code MISSED} deviation withdrawn. Its
      * {@code OVERDUE} deviation, which the due-date row recorded on the way to {@code MISSED}, stays —
-     * and is recorded now should it somehow be absent, so the revised verdict carries its deviation like
-     * any other.
+     * and is back-filled should it somehow be absent, so the revised verdict carries its deviation like
+     * any other. A back-filled deviation raises no alert: the revision makes the step less late, not
+     * more (see {@link BatchDeviations}).
+     *
+     * <p>A step already {@code OVERDUE} is already right. That is the usual case — work recorded late,
+     * in order, after its due-date row made it {@code OVERDUE} — so it is not counted as skipped.
      *
      * <p>A step not yet judged is left to its due-date row, which breaches on this same
      * {@code completed_at} and records the {@code OVERDUE} with its deviation — one breach, one row.
-     * One already {@code OVERDUE} is already right.
      */
     private void applyLateButNotMissed(StepSlaStateTransition transition, StepInstance step,
-                                       List<PendingDeviation> breaches) {
+                                       BatchDeviations deviations) {
         OffsetDateTime missedDate = slaThresholdReader.getThresholds(step.getId()).missedDate();
         if (!lateButNotMissed(step, missedDate)) {
             skippedCounter.increment();
@@ -392,14 +394,19 @@ public class SlaTransitionApplier {
                     transition.getId());
             return;
         }
+        if (step.getSlaStatus() == SlaStatus.OVERDUE) {
+            log.debug("Step {} is already OVERDUE — transition {} has nothing to revise",
+                    step.getId(), transition.getId());
+            return;
+        }
         if (step.getSlaStatus() != SlaStatus.MISSED) {
             skippedCounter.increment();
             return;
         }
 
-        reviseVerdict(step, SlaStatus.OVERDUE, List.of(DeviationType.MISSED), breaches);
+        reviseVerdict(step, SlaStatus.OVERDUE, List.of(DeviationType.MISSED), deviations);
         if (deviationRecorder.findDeviations(step, List.of(DeviationType.OVERDUE)).isEmpty()) {
-            breaches.add(new PendingDeviation(step, DeviationType.OVERDUE));
+            deviations.addBackfill(step, DeviationType.OVERDUE);
         }
     }
 
@@ -429,13 +436,13 @@ public class SlaTransitionApplier {
      * moment later by the same commit.
      */
     private void reviseVerdict(StepInstance step, SlaStatus revisedStatus, Collection<DeviationType> withdrawnTypes,
-                               List<PendingDeviation> breaches) {
+                               BatchDeviations deviations) {
         SlaStatus previousStatus = step.getSlaStatus();
         step.setSlaStatus(revisedStatus);
         stepInstanceRepository.save(step);
         stateTransitionHistoryWriter.recordStepInstanceTransition(step, OffsetDateTime.now(ZoneOffset.UTC));
 
-        breaches.removeIf(pending -> pending.step() == step && withdrawnTypes.contains(pending.deviationType()));
+        deviations.drop(step, withdrawnTypes);
         List<Deviation> withdrawn = deviationRecorder.withdrawDeviations(step, withdrawnTypes,
                 "step %s was recorded at %s: %s, not %s".formatted(
                         step.getId(), step.getCompletedAt(), revisedStatus, previousStatus));
@@ -457,14 +464,14 @@ public class SlaTransitionApplier {
 
     /** The deadline was not met: advance the SLA, and queue the deviation for the end of the batch. */
     private void applyBreach(StepSlaStateTransition transition, StepInstance step,
-                             List<PendingDeviation> breaches) {
+                             BatchDeviations deviations) {
         if (!writeSlaStatus(step, transition.getTransitionType().breachStatus())) {
             // Already at or past this outcome: a re-fetched row, or rows applied out of order.
             skippedCounter.increment();
             return;
         }
 
-        breaches.add(deviationFor(transition, step));
+        deviations.addBreach(deviationFor(transition, step));
     }
 
     /**

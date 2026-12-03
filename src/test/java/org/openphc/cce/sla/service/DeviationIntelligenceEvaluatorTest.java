@@ -21,6 +21,7 @@ import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.*;
 
 @ExtendWith(MockitoExtension.class)
@@ -82,6 +83,20 @@ class DeviationIntelligenceEvaluatorTest {
 
         assertEquals(0, evaluator.evaluate(List.of(deviationId)));
         verify(intelligenceActionEvaluator, never()).evaluateOnDeviation(any(), any());
+        assertEquals(0.0, meterRegistry.counter("cce.sla.intelligence.failed").count());
+    }
+
+    @Test
+    void aDeviationWithdrawnBeforeItIsRead_firesNothingAndIsNoFailure() {
+        // Recorded by one batch, then withdrawn by another replica's batch before this read: a
+        // late-arriving event showed the work was done in time. There is nothing left to alert on.
+        Deviation withdrawn = recordedDeviation(1);
+        Deviation next = recordedDeviation(1);
+        when(deviationRepository.findById(withdrawn.getId())).thenReturn(Optional.empty());
+
+        assertEquals(1, evaluator.evaluate(List.of(withdrawn.getId(), next.getId())));
+        verify(intelligenceActionEvaluator, never()).evaluateOnDeviation(any(), eq(withdrawn));
+        verify(transactionManager, times(2)).commit(any());
         assertEquals(0.0, meterRegistry.counter("cce.sla.intelligence.failed").count());
     }
 

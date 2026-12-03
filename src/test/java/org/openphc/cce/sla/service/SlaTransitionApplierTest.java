@@ -47,14 +47,16 @@ class SlaTransitionApplierTest {
     @Mock private StateTransitionHistoryWriter stateTransitionHistoryWriter;
     @Mock private SlaThresholdReader slaThresholdReader;
 
+    private SimpleMeterRegistry meterRegistry;
     private SlaTransitionApplier applier;
     private final OffsetDateTime now = OffsetDateTime.now(ZoneOffset.UTC);
 
     @BeforeEach
     void setUp() {
+        meterRegistry = new SimpleMeterRegistry();
         applier = new SlaTransitionApplier(transitionRepository, stepInstanceRepository,
                 deviationRecorder, stateTransitionHistoryWriter, slaThresholdReader,
-                "test-instance", 100, 3600, new SimpleMeterRegistry());
+                "test-instance", 100, 3600, meterRegistry);
     }
 
     // ── the work never arrived ──
@@ -504,6 +506,34 @@ class SlaTransitionApplierTest {
         }
 
         @Test
+        void aBackfilledOverdueDeviation_raisesNoAlert_whileABreachInTheSameBatchStillDoes() {
+            // The revision makes the step less late than judged, so its back-filled OVERDUE deviation
+            // is recorded but not sent for intelligence. Another step's breach in the same batch is.
+            OffsetDateTime due = now.minusDays(10);
+            StepInstance revised = step(StepStatus.COMPLETED, SlaStatus.MISSED, "must", due.plusHours(3));
+            revised.setDueDate(due);
+            when(slaThresholdReader.getThresholds(revised.getId()))
+                    .thenReturn(new SlaThresholdReader.SlaThresholds(due, due.plusDays(1)));
+            when(deviationRecorder.findDeviations(revised, List.of(DeviationType.OVERDUE))).thenReturn(List.of());
+            StepInstance breached = step(StepStatus.NOT_STARTED, null, "must", null);
+            when(transitionRepository.fetchTransitions(any(), any())).thenReturn(List.of(
+                    transitionFor(revised, SlaTransitionType.OVERDUE_CONDITION_REACHED, due.plusHours(3)),
+                    transitionFor(breached, SlaTransitionType.DUE_DATE_REACHED, now.minusMinutes(1))));
+            Deviation backfill = Deviation.builder().id(UUID.randomUUID()).stepInstance(revised)
+                    .deviationType(DeviationType.OVERDUE).build();
+            Deviation breach = Deviation.builder().id(UUID.randomUUID()).stepInstance(breached)
+                    .deviationType(DeviationType.OVERDUE).build();
+            when(deviationRecorder.recordDeviations(any())).thenReturn(List.of(backfill, breach));
+            List<UUID> recordedDeviationIds = new ArrayList<>();
+
+            applier.fetchAndApply(new ArrayList<>(), recordedDeviationIds);
+
+            assertDeviationsRecorded(new PendingDeviation(revised, DeviationType.OVERDUE),
+                    new PendingDeviation(breached, DeviationType.OVERDUE));
+            assertEquals(List.of(breach.getId()), recordedDeviationIds);
+        }
+
+        @Test
         void theOverdueConditionLeavesAStepNotYetJudgedToItsDueDateRow() {
             // One breach, one row: the due-date row breaches on the same completed_at.
             OffsetDateTime due = now.minusHours(5);
@@ -537,6 +567,8 @@ class SlaTransitionApplierTest {
             assertEquals(SlaStatus.OVERDUE, step.getSlaStatus());
             verify(stepInstanceRepository, never()).save(any());
             verify(deviationRecorder, never()).withdrawDeviations(any(), any(), any());
+            // The usual late completion, not an anomaly: it is not counted as skipped.
+            assertEquals(0.0, skipped());
         }
 
         @Test
@@ -590,10 +622,13 @@ class SlaTransitionApplierTest {
 
         @Test
         void aRevisedStepIsNotBreachedAgainByItsRemainingRows() {
-            // completed_at never changes, so a deadline row applied after the revision — a retry, or one
-            // that was backed off — finds the work recorded in time and records nothing.
+            // A step judged OVERDUE, then revised to MET when its event showed the work was done before
+            // the due date. Its missed-date row was still pending, and comes round later. completed_at
+            // never changes, so that row finds the work recorded in time: no breach at all. Not a breach
+            // that the forward-only rule then refuses — that would count as skipped.
             OffsetDateTime due = now.minusDays(10);
             StepInstance step = step(StepStatus.COMPLETED, SlaStatus.MET, "must", due.minusMinutes(5));
+            step.setDueDate(due);
             StepSlaStateTransition missedRow = transitionFor(step, SlaTransitionType.MISSED_DATE_REACHED, due.plusDays(1));
             fetch(missedRow);
 
@@ -601,6 +636,8 @@ class SlaTransitionApplierTest {
 
             assertEquals(SlaStatus.MET, step.getSlaStatus());
             assertDeviationsRecorded();
+            assertEquals(0.0, skipped());
+            verify(stateTransitionHistoryWriter, never()).recordStepInstanceTransition(any(), any());
             assertTrue(missedRow.isProcessed());
         }
     }
@@ -824,6 +861,10 @@ class SlaTransitionApplierTest {
 
             assertEquals(10, transition.getAttempts());
         }
+    }
+
+    private double skipped() {
+        return meterRegistry.counter("cce.sla.transitions.skipped").count();
     }
 
     private void fetch(StepSlaStateTransition transition) {
