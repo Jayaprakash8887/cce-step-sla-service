@@ -25,7 +25,8 @@ import java.util.UUID;
  * failure mode to reason about.
  *
  * <p>Safe to run on every instance concurrently — the applier's {@code FOR UPDATE SKIP LOCKED} fetch is
- * what keeps them off each other's rows.
+ * what keeps them off each other's rows. It does not keep them off each other's steps: two instances can
+ * judge different rows of one step at once ({@code docs/known-issues.md}, issue 4).
  *
  * <p>Once a batch has committed, the deviations it recorded go to {@link DeviationIntelligenceEvaluator}
  * for their intelligence actions. A deviation whose evaluation fails is contained there; it does not stop

@@ -14,7 +14,8 @@ import org.openphc.cce.common.deviation.DeviationRecorder.PendingDeviation;
 import org.openphc.cce.common.history.StateTransitionHistoryWriter;
 import jakarta.persistence.EntityManager;
 import org.openphc.cce.sla.domain.repository.SlaTransitionFetchRepository;
-import org.openphc.cce.sla.domain.repository.StepSlaStatusRepository;
+import org.openphc.cce.sla.domain.repository.StepSlaStatusWriter;
+import org.hibernate.Session;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
@@ -27,7 +28,9 @@ import java.time.Duration;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.UUID;
 
 /**
@@ -45,14 +48,18 @@ import java.util.UUID;
  * reserves the row, so concurrent instances drain disjoint sets with no lease table and no leader election, and a
  * deviation can never be recorded without the row being marked processed in the same commit.
  *
- * <h2>The fetch also locks the step</h2>
- * {@link SlaTransitionFetchRepository#fetchTransitions} joins {@code StepInstance} under the same lock,
- * so a step is held by exactly one replica for the whole of {@link #fetchAndApply} — not just for the
- * instant {@link #writeSlaStatus} runs its {@code UPDATE}. That is what makes the forward-only check in
- * {@link #writeSlaStatus} reliable: by the time it reads {@code sla_status}, no other replica can be
- * concurrently judging the same step's other rows, and Matcher cannot be mid-completion on it either.
- * {@link #MAX_BATCH_SIZE} bounds how long that hold can last, since every step tied to a row in the batch
- * is locked from the fetch, whether or not that row turns out to need a write at all.
+ * <h2>The fetch reads the step but does not lock it</h2>
+ * {@link SlaTransitionFetchRepository#fetchTransitions} joins {@code StepInstance} in, so each row arrives
+ * with its step, and a step's rows in one batch share one managed instance. The lock is the row's alone:
+ * on PostgreSQL, Hibernate 7 emits {@code ... for no key update of} the transition's alias
+ * {@code skip locked}, so {@code step_instance} is read, not locked. Two things follow:
+ * <ul>
+ *   <li>Matcher can complete a step while a batch holding one of its rows runs. So a verdict writes
+ *       {@code sla_status} alone, never the step as it was read (see {@link #writeSlaStatus}).</li>
+ *   <li>Two replicas can each hold a different row of the same step and judge it at once. The
+ *       forward-only check in {@link #writeSlaStatus} then holds within each replica, not across them
+ *       ({@code docs/known-issues.md}, issue 4).</li>
+ * </ul>
  *
  * <p>Separate bean from {@link SlaTransitionEvaluator}, which drives the polling loop. Not cosmetic:
  * Spring's transaction proxy is bypassed by self-invocation, so a driver calling its own
@@ -72,8 +79,8 @@ import java.util.UUID;
  * breach but a condition already satisfied: Matcher writes a {@code MET_CONDITION_REACHED} row the
  * moment a completing event lands before the step's due date, with that {@code completed_at} as its
  * {@code process_by}, so the row is due at once and this service records the verdict on its next cycle.
- * One fetch, one loop — there is no second sweep of {@code step_instance}, even though the fetch now
- * joins it to take the step-level lock described above.
+ * One fetch, one loop — there is no second sweep of {@code step_instance}, even though the fetch joins
+ * it to bring each row's step along.
  *
  * <p>A row is fetched for exactly one reason: its schedule has come round, and the verdict it stands
  * for must be reached ({@code fetchTransitions}). Nothing pulls a step's remaining rows forward because
@@ -143,8 +150,9 @@ public class SlaTransitionApplier {
     /**
      * Hard ceiling on {@code cce.sla.batch-size}, enforced at startup.
      *
-     * <p>The fetch locks every step tied to a row in the batch for the whole of {@link #fetchAndApply},
-     * not just the moment a write happens — see {@link SlaTransitionFetchRepository#fetchTransitions}.
+     * <p>The fetch locks every row in the batch for the whole of {@link #fetchAndApply}, and each verdict's
+     * write locks its step from then until the batch commits — see
+     * {@link SlaTransitionFetchRepository#fetchTransitions}.
      * Measured end to end against this exact fetch-and-apply path (not a prototype) on a 20-million-row
      * {@code step_instance} table: 250–350 rows reliably finished under the 5-second poll interval;
      * 450–550 rows straddled it, with real run-to-run variance (450 rows ranged 4.5–9.7 seconds across
@@ -155,13 +163,13 @@ public class SlaTransitionApplier {
      *
      * <p>100 — the existing default — sits comfortably below where this starts, with margin for the
      * variance observed. Raising this value without re-measuring on production-scale hardware risks
-     * holding {@code step_instance} locks, and therefore blocking Matcher's own writes to those steps,
-     * for several seconds per batch.
+     * holding the batch's rows, and the steps it has written, for several seconds per batch: Matcher's
+     * write to such a step waits for the batch to commit.
      */
     private static final int MAX_BATCH_SIZE = 100;
 
     private final SlaTransitionFetchRepository transitionRepository;
-    private final StepSlaStatusRepository stepSlaStatusRepository;
+    private final StepSlaStatusWriter stepSlaStatusWriter;
     private final EntityManager entityManager;
     private final DeviationRecorder deviationRecorder;
     private final StateTransitionHistoryWriter stateTransitionHistoryWriter;
@@ -172,7 +180,7 @@ public class SlaTransitionApplier {
     private final Counter skippedCounter;
 
     public SlaTransitionApplier(SlaTransitionFetchRepository transitionRepository,
-                                StepSlaStatusRepository stepSlaStatusRepository,
+                                StepSlaStatusWriter stepSlaStatusWriter,
                                 EntityManager entityManager,
                                 DeviationRecorder deviationRecorder,
                                 StateTransitionHistoryWriter stateTransitionHistoryWriter,
@@ -188,7 +196,7 @@ public class SlaTransitionApplier {
                             .formatted(batchSize, MAX_BATCH_SIZE));
         }
         this.transitionRepository = transitionRepository;
-        this.stepSlaStatusRepository = stepSlaStatusRepository;
+        this.stepSlaStatusWriter = stepSlaStatusWriter;
         this.entityManager = entityManager;
         this.deviationRecorder = deviationRecorder;
         this.stateTransitionHistoryWriter = stateTransitionHistoryWriter;
@@ -218,8 +226,8 @@ public class SlaTransitionApplier {
      * deferring them to the end of the same transaction changes no verdict.
      *
      * <p>Their intelligence actions are not evaluated here. Publishing waits on a Kafka acknowledgement,
-     * and this transaction holds every step in the batch under {@code FOR UPDATE} — a slow broker would
-     * hold Matcher off those steps for as long. The ids go back to the caller instead, which hands each
+     * and this transaction holds every step it has written until it commits — a slow broker would hold
+     * Matcher off those steps for as long. The ids go back to the caller instead, which hands each
      * to {@link DeviationIntelligenceEvaluator} once this transaction has committed.
      *
      * @param fetchedIds populated with the id of every row fetched, so the caller can back them off if the
@@ -232,7 +240,7 @@ public class SlaTransitionApplier {
     public int fetchAndApply(List<UUID> fetchedIds, List<UUID> recordedDeviationIds) {
         OffsetDateTime now = OffsetDateTime.now(ZoneOffset.UTC);
         List<StepSlaStateTransition> dueTransitions = transitionRepository.fetchTransitions(now, Limit.of(batchSize));
-        List<PendingDeviation> breaches = new ArrayList<>();
+        Batch batch = new Batch(new ArrayList<>(), new LinkedHashSet<>());
 
         for (StepSlaStateTransition transition : dueTransitions) {
             fetchedIds.add(transition.getId());
@@ -241,16 +249,19 @@ public class SlaTransitionApplier {
                 log.error("SLA transition {} for step {} has now been attempted {} times",
                         transition.getId(), transition.getStepInstance().getId(), transition.getAttempts());
             }
-            applyTransition(transition, breaches);
+            applyTransition(transition, batch);
         }
-        for (Deviation deviation : deviationRecorder.recordDeviations(breaches)) {
+        if (!batch.judged().isEmpty()) {
+            stepSlaStatusWriter.write(batch.judged());
+        }
+        for (Deviation deviation : deviationRecorder.recordDeviations(batch.breaches())) {
             recordedDeviationIds.add(deviation.getId());
         }
         return dueTransitions.size();
     }
 
-    private void applyTransition(StepSlaStateTransition transition, List<PendingDeviation> breaches) {
-        // Already loaded and locked by the fetch, which joins each row's step in.
+    private void applyTransition(StepSlaStateTransition transition, Batch batch) {
+        // Already loaded by the fetch, which joins each row's step in. Not locked: see the class comment.
         StepInstance step = transition.getStepInstance();
 
         if (!RequiredBehavior.isMandatory(step.getRequiredBehavior())) {
@@ -267,9 +278,9 @@ public class SlaTransitionApplier {
         }
 
         if (transition.getTransitionType() == SlaTransitionType.MET_CONDITION_REACHED) {
-            applyOnTime(transition, step);
+            applyOnTime(transition, step, batch);
         } else if (breachedThreshold(transition, step)) {
-            applyBreach(transition, step, breaches);
+            applyBreach(transition, step, batch);
         }
         // A deadline that was kept records nothing: the step's own MET row carries that verdict, and
         // beating the missed date says only that the step was not written off. Such a row falls
@@ -303,7 +314,7 @@ public class SlaTransitionApplier {
      *
      * <p>No deviation: there is nothing deviant about work done on time.
      */
-    private void applyOnTime(StepSlaStateTransition transition, StepInstance step) {
+    private void applyOnTime(StepSlaStateTransition transition, StepInstance step, Batch batch) {
         if (!beatItsDueDate(step)) {
             skippedCounter.increment();
             log.warn("Step {} no longer reads as on time (stepStatus={}, completedAt={}, dueDate={}) — "
@@ -313,7 +324,7 @@ public class SlaTransitionApplier {
             return;
         }
 
-        if (!writeSlaStatus(step, SlaStatus.MET)) {
+        if (!writeSlaStatus(step, SlaStatus.MET, batch)) {
             // Already judged: a re-fetched row, or a deadline that beat this row to the step.
             skippedCounter.increment();
             return;
@@ -332,15 +343,14 @@ public class SlaTransitionApplier {
     }
 
     /** The deadline was not met: advance the SLA, and queue the deviation for the end of the batch. */
-    private void applyBreach(StepSlaStateTransition transition, StepInstance step,
-                             List<PendingDeviation> breaches) {
-        if (!writeSlaStatus(step, transition.getTransitionType().breachStatus())) {
+    private void applyBreach(StepSlaStateTransition transition, StepInstance step, Batch batch) {
+        if (!writeSlaStatus(step, transition.getTransitionType().breachStatus(), batch)) {
             // Already at or past this outcome: a re-fetched row, or rows applied out of order.
             skippedCounter.increment();
             return;
         }
 
-        breaches.add(deviationFor(transition, step));
+        batch.breaches().add(deviationFor(transition, step));
     }
 
     /**
@@ -351,34 +361,34 @@ public class SlaTransitionApplier {
      * never replace {@code MISSED} after rows applied out of order on a retry, and {@code MET} is written
      * only over null, so a step already found {@code OVERDUE} cannot be relabelled as on time.
      *
-     * <p>This check reads {@code step.getSlaStatus()} with no lock of its own, which would ordinarily be
-     * a race between two replicas each holding a different row of the same step. It is safe here only
-     * because {@link SlaTransitionFetchRepository#fetchTransitions} already holds this step under
-     * {@code FOR UPDATE} for the whole batch — no other replica can be concurrently reading or writing
-     * it. Do not call this method, or read a step loaded outside that fetch, without that lock in place.
+     * <p>This check reads {@code step.getSlaStatus()} as the fetch loaded it, or as this batch last set
+     * it. Within one replica that is enough: a step's rows in one batch are applied in turn, on
+     * one instance. Across replicas it is not. The fetch does not lock the step, so another replica can be
+     * judging another of its rows at the same time, and the verdict committed last stands, even one this
+     * check would have refused ({@code docs/known-issues.md}, issue 4).
      *
      * <p>Only {@code sla_status} (and {@code updated_at}) is written, never the step as it was read. The
-     * step was read at the fetch, and Matcher can complete it before this transaction commits: on
-     * PostgreSQL, Hibernate 7 locks the transition row only ({@code for no key update of} the transition's
-     * alias), so Matcher's update of the step does not wait. Writing the whole row back would undo that
-     * completion. The step is then refreshed, so the history row, the
-     * deviation and the batch's later rows for the same step see the row as it now stands, a completion
-     * that landed meanwhile included. Nothing of the step is changed in memory, so the session has
-     * nothing of its own to flush.
+     * step was read at the fetch, and Matcher can complete it before this transaction commits, since the
+     * fetch does not lock it. Writing the whole row back would undo that completion. So the step is made
+     * read-only in the session before its status is set: Hibernate no longer dirty-checks it, and the
+     * new status lives in memory only, where the history row, the deviation and the batch's later rows
+     * for the same step read it. {@link StepSlaStatusWriter} writes the column itself once the batch has
+     * been judged. The history row records {@code step_status} as the fetch read it.
      *
      * @return whether the status was written
      */
-    private boolean writeSlaStatus(StepInstance step, SlaStatus newStatus) {
+    private boolean writeSlaStatus(StepInstance step, SlaStatus newStatus, Batch batch) {
         SlaStatus currentStatus = step.getSlaStatus();
         if (!newStatus.canReplace(currentStatus)) {
             log.debug("Step {} is already {} — not writing {}", step.getId(), currentStatus, newStatus);
             return false;
         }
 
-        OffsetDateTime writtenAt = OffsetDateTime.now(ZoneOffset.UTC);
-        stepSlaStatusRepository.updateSlaStatus(step.getId(), newStatus, writtenAt);
-        entityManager.refresh(step);
-        stateTransitionHistoryWriter.recordStepInstanceTransition(step, writtenAt);
+        entityManager.unwrap(Session.class).setReadOnly(step, true);
+        step.setSlaStatus(newStatus);
+        batch.judged().add(step);
+        stateTransitionHistoryWriter.recordStepInstanceTransition(
+                step, OffsetDateTime.now(ZoneOffset.UTC));
         appliedCounter.increment();
 
         log.info("Step {} (actionId={}) SLA {} -> {}",
@@ -395,6 +405,13 @@ public class SlaTransitionApplier {
      */
     private PendingDeviation deviationFor(StepSlaStateTransition transition, StepInstance step) {
         return new PendingDeviation(step, transition.getTransitionType().breachDeviation());
+    }
+
+    /**
+     * What one batch has decided so far: the breaches to record, and the steps whose {@code sla_status}
+     * to write. A step whose rows are judged twice in one batch is written once, with its last status.
+     */
+    private record Batch(List<PendingDeviation> breaches, Set<StepInstance> judged) {
     }
 
     private void markProcessed(StepSlaStateTransition transition) {

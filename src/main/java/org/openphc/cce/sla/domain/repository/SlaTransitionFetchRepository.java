@@ -25,7 +25,7 @@ import java.util.UUID;
  *
  * <p>{@code next_attempt_at} passing is what makes a row eligible; {@code process_by} is joined in as a
  * redundant, index-friendly bound (see {@link #fetchTransitions}), and {@code step_instance} is fetched
- * with each row, which also brings it into the same lock.
+ * with each row, though not locked with it.
  */
 @Repository
 public interface SlaTransitionFetchRepository extends JpaRepository<StepSlaStateTransition, UUID> {
@@ -39,23 +39,19 @@ public interface SlaTransitionFetchRepository extends JpaRepository<StepSlaState
      * rest instead of blocking. The row lock <em>is</em> what reserves the row, so no lease table and no
      * leader election are needed.
      *
-     * <h2>Why the join to {@code step_instance}</h2>
-     * A step has up to three transition rows (its two thresholds and its {@code MET_CONDITION_REACHED}),
-     * and {@code FOR UPDATE SKIP LOCKED} on {@code t} alone only protects a single row at a time — two
-     * replicas can each claim a different row of the <em>same</em> step and both judge it concurrently,
-     * racing on {@code step_instance.sla_status}. Fetching {@code StepInstance} in this query brings it
-     * under the same {@code PESSIMISTIC_WRITE} lock: Hibernate emits {@code ... join step_instance ...
-     * for no key update skip locked}, with no {@code OF} list, so a row is skipped if either its own row
-     * or its step is already held. A step can therefore only ever be claimed by one replica at a time,
-     * for as long as that replica's transaction runs — see
-     * {@link org.openphc.cce.sla.service.SlaTransitionApplier}'s {@code MAX_BATCH_SIZE} for why
-     * {@code cce.sla.batch-size} is capped, which bounds how long that hold can last.
-     *
-     * <p>The fetch also hands the applier every step it judges, so a batch costs one query however large
-     * it grows, and a step's rows in the same batch all see the one managed instance — a verdict the
-     * first writes is visible to the rest. The join must keep {@code FETCH} (or otherwise select from
+     * <h2>The join to {@code step_instance} brings the step, not its lock</h2>
+     * The fetch hands the applier every step it judges, so a batch costs one query however large it
+     * grows, and a step's rows in the same batch all see the one managed instance — a verdict the first
+     * writes is visible to the rest. The join must keep {@code FETCH} (or otherwise select from
      * {@code s}): a bare {@code JOIN t.stepInstance s} is pruned from the SQL, since the association is
-     * non-null and nothing of {@code s} is used, and the step's lock goes with it.
+     * non-null and nothing of {@code s} is used.
+     *
+     * <p>The lock covers the transition rows only. On PostgreSQL, Hibernate 7 emits {@code ... join
+     * step_instance si1_0 ... for no key update of ssst1_0 skip locked}: the step is read, not locked.
+     * A step has up to three transition rows (its two thresholds and its {@code MET_CONDITION_REACHED}),
+     * so two replicas can each claim a different row of the <em>same</em> step and judge it at once
+     * ({@code docs/known-issues.md}, issue 4). And Matcher can complete a step while its row is held
+     * here, which is why the applier writes {@code sla_status} alone.
      *
      * <p>Selects on {@code next_attempt_at}, equal to {@code process_by} initially and pushed out by a
      * failure so a retry is deferred without rewriting {@code process_by} — which stays the immutable
