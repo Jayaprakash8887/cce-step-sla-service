@@ -48,18 +48,14 @@ import java.util.UUID;
  * reserves the row, so concurrent instances drain disjoint sets with no lease table and no leader election, and a
  * deviation can never be recorded without the row being marked processed in the same commit.
  *
- * <h2>The fetch reads the step but does not lock it</h2>
- * {@link SlaTransitionFetchRepository#fetchTransitions} joins {@code StepInstance} in, so each row arrives
- * with its step, and a step's rows in one batch share one managed instance. The lock is the row's alone:
- * on PostgreSQL, Hibernate 7 emits {@code ... for no key update of} the transition's alias
- * {@code skip locked}, so {@code step_instance} is read, not locked. Two things follow:
- * <ul>
- *   <li>Matcher can complete a step while a batch holding one of its rows runs. So a verdict writes
- *       {@code sla_status} alone, never the step as it was read (see {@link #writeSlaStatus}).</li>
- *   <li>Two replicas can each hold a different row of the same step and judge it at once. The
- *       forward-only check in {@link #writeSlaStatus} then holds within each replica, not across them
- *       ({@code docs/known-issues.md}, issue 4).</li>
- * </ul>
+ * <h2>The fetch also locks the step</h2>
+ * {@link SlaTransitionFetchRepository#fetchTransitions} joins {@code StepInstance} under the same lock,
+ * so a step is held by exactly one replica for the whole of {@link #fetchAndApply} — not just for the
+ * instant its {@code sla_status} is written. That is what makes the forward-only check in
+ * {@link #writeSlaStatus} reliable: by the time it reads {@code sla_status}, no other replica can be
+ * judging the same step's other rows, and Matcher cannot be mid-completion on it either.
+ * {@link #MAX_BATCH_SIZE} bounds how long that hold can last, since every step tied to a row in the batch
+ * is locked from the fetch, whether or not that row turns out to need a write at all.
  *
  * <p>Separate bean from {@link SlaTransitionEvaluator}, which drives the polling loop. Not cosmetic:
  * Spring's transaction proxy is bypassed by self-invocation, so a driver calling its own
@@ -80,7 +76,7 @@ import java.util.UUID;
  * moment a completing event lands before the step's due date, with that {@code completed_at} as its
  * {@code process_by}, so the row is due at once and this service records the verdict on its next cycle.
  * One fetch, one loop — there is no second sweep of {@code step_instance}, even though the fetch joins
- * it to bring each row's step along.
+ * it to take the step-level lock described above.
  *
  * <p>A row is fetched for exactly one reason: its schedule has come round, and the verdict it stands
  * for must be reached ({@code fetchTransitions}). Nothing pulls a step's remaining rows forward because
@@ -131,8 +127,8 @@ import java.util.UUID;
  * only the same thing at the due date.
  *
  * <p>{@code step_status} is never written here. Crossing a deadline says nothing about whether the event
- * arrived. Nor is it written back: a verdict updates {@code sla_status} alone, so a completion Matcher
- * commits after the fetch is kept (see {@link #writeSlaStatus}).
+ * arrived. Nor is it written back: a verdict updates {@code sla_status} alone (see
+ * {@link #writeSlaStatus}).
  *
  * <p>Nothing in the table turns on <em>when</em> a row is applied, which is what makes fetching a
  * completed step's rows early safe: the same columns decide the outcome whether the row is applied at
@@ -150,8 +146,8 @@ public class SlaTransitionApplier {
     /**
      * Hard ceiling on {@code cce.sla.batch-size}, enforced at startup.
      *
-     * <p>The fetch locks every row in the batch for the whole of {@link #fetchAndApply}, and each verdict's
-     * write locks its step from then until the batch commits — see
+     * <p>The fetch locks every row in the batch, and every step tied to one, for the whole of
+     * {@link #fetchAndApply}, not just the moment a write happens — see
      * {@link SlaTransitionFetchRepository#fetchTransitions}.
      * Measured end to end against this exact fetch-and-apply path (not a prototype) on a 20-million-row
      * {@code step_instance} table: 250–350 rows reliably finished under the 5-second poll interval;
@@ -163,8 +159,8 @@ public class SlaTransitionApplier {
      *
      * <p>100 — the existing default — sits comfortably below where this starts, with margin for the
      * variance observed. Raising this value without re-measuring on production-scale hardware risks
-     * holding the batch's rows, and the steps it has written, for several seconds per batch: Matcher's
-     * write to such a step waits for the batch to commit.
+     * holding {@code step_instance} locks, and therefore blocking Matcher's own writes to those steps,
+     * for several seconds per batch.
      */
     private static final int MAX_BATCH_SIZE = 100;
 
@@ -226,8 +222,8 @@ public class SlaTransitionApplier {
      * deferring them to the end of the same transaction changes no verdict.
      *
      * <p>Their intelligence actions are not evaluated here. Publishing waits on a Kafka acknowledgement,
-     * and this transaction holds every step it has written until it commits — a slow broker would hold
-     * Matcher off those steps for as long. The ids go back to the caller instead, which hands each
+     * and this transaction holds every step in the batch under {@code FOR UPDATE} — a slow broker would
+     * hold Matcher off those steps for as long. The ids go back to the caller instead, which hands each
      * to {@link DeviationIntelligenceEvaluator} once this transaction has committed.
      *
      * @param fetchedIds populated with the id of every row fetched, so the caller can back them off if the
@@ -261,7 +257,7 @@ public class SlaTransitionApplier {
     }
 
     private void applyTransition(StepSlaStateTransition transition, Batch batch) {
-        // Already loaded by the fetch, which joins each row's step in. Not locked: see the class comment.
+        // Already loaded and locked by the fetch, which joins each row's step in.
         StepInstance step = transition.getStepInstance();
 
         if (!RequiredBehavior.isMandatory(step.getRequiredBehavior())) {
@@ -362,18 +358,19 @@ public class SlaTransitionApplier {
      * only over null, so a step already found {@code OVERDUE} cannot be relabelled as on time.
      *
      * <p>This check reads {@code step.getSlaStatus()} as the fetch loaded it, or as this batch last set
-     * it. Within one replica that is enough: a step's rows in one batch are applied in turn, on
-     * one instance. Across replicas it is not. The fetch does not lock the step, so another replica can be
-     * judging another of its rows at the same time, and the verdict committed last stands, even one this
-     * check would have refused ({@code docs/known-issues.md}, issue 4).
+     * it, with no lock of its own. That is safe only because
+     * {@link SlaTransitionFetchRepository#fetchTransitions} holds this step for the whole batch: no other
+     * replica can be reading or writing it, and Matcher cannot change it, so what was read is what is in
+     * the table until this transaction commits. Do not call this method, or read a step loaded outside
+     * that fetch, without that lock in place.
      *
-     * <p>Only {@code sla_status} (and {@code updated_at}) is written, never the step as it was read. The
-     * step was read at the fetch, and Matcher can complete it before this transaction commits, since the
-     * fetch does not lock it. Writing the whole row back would undo that completion. So the step is made
-     * read-only in the session before its status is set: Hibernate no longer dirty-checks it, and the
-     * new status lives in memory only, where the history row, the deviation and the batch's later rows
-     * for the same step read it. {@link StepSlaStatusWriter} writes the column itself once the batch has
-     * been judged. The history row records {@code step_status} as the fetch read it.
+     * <p>Only {@code sla_status} (and {@code updated_at}) is written, never the whole step. The service
+     * owns that column and no other, and a full-row write is what undid Matcher's completions when an
+     * upgrade to Hibernate 7.4 quietly narrowed the fetch's lock to the transition row: the step, read
+     * before Matcher completed it, was written back over the completion. So the step is made read-only in
+     * the session before its status is set: Hibernate no longer dirty-checks it, and the new status lives
+     * in memory only, where the history row, the deviation and the batch's later rows for the same step
+     * read it. {@link StepSlaStatusWriter} writes the column itself once the batch has been judged.
      *
      * @return whether the status was written
      */

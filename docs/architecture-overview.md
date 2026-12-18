@@ -160,20 +160,24 @@ stays the immutable record of when the deadline fell. The `process_by <= now` bo
 `process_by`, a Matcher migration) it lets Postgres walk that index in `ORDER BY` order and stop after
 one batch, instead of reading and sorting the whole due backlog to return the top `batchSize`.
 
-**The fetch also fetches `step_instance`, but does not lock it.** `JOIN FETCH t.stepInstance` hands the
-applier every step it judges, so a batch is one query however large it grows, and a step's rows in one
-batch share a single managed instance. It has to stay a *fetch* join: a bare `JOIN t.stepInstance`
-selects nothing from the step and is pruned from the SQL. The lock is the row's alone: on PostgreSQL,
-Hibernate 7 emits `... join step_instance si1_0 ... for no key update of ssst1_0 skip locked`. Two things
-follow:
+**The fetch also fetches `step_instance`, under the same lock.** A step has up to three transition rows
+(its two thresholds and its `MET_CONDITION_REACHED`), and locking `step_sla_state_transition` rows alone
+only protects one row at a time — two replicas could each claim a different row of the *same* step and
+judge it concurrently, racing on `step_instance.sla_status`, and Matcher could complete a step while a
+batch judged it from the copy it had read. So the fetch locks the step as well: a row is skipped if
+either it or its step is held, and a step is held by exactly one replica for as long as that replica's
+batch transaction runs. `MAX_BATCH_SIZE` (§7) bounds how long that hold can last. On PostgreSQL the fetch
+emits `... join step_instance si1_0 ... for no key update of ssst1_0,si1_0 skip locked`.
 
-- **Matcher is not held off the step.** It can complete a step while a batch holding one of its rows
-  runs. So a verdict writes `sla_status` (and `updated_at`) alone, never the step as it was read, which
-  would put a completed step back to `NOT_STARTED` (§4, [What it does not write](#what-it-does-not-write)).
-- **Two replicas can judge one step at once.** A step has up to three transition rows (its two
-  thresholds and its `MET_CONDITION_REACHED`), and two replicas can each claim a different one. The
-  forward-only rule then holds within each replica, not across them: the verdict committed last stands
-  ([Known issues](known-issues.md), issue 4).
+Hibernate 7.4 locks only the root entity's table by default (`for no key update of ssst1_0`), so the
+fetch is written by hand rather than as a `@Query`, to ask for `Locking.Scope.INCLUDE_FETCHES`, which
+JPA 3.2 has no equivalent for. Hibernate deprecates it for removal in 8.0, where JPA 4's
+`PessimisticLockScope` replaces it; until then `StepLockPostgresTest` checks the lock against PostgreSQL.
+
+The same query hands the applier every step it judges, so a batch is one query however large it grows,
+and a step's rows in one batch share a single managed instance. It has to stay a *fetch* join: a bare
+`JOIN t.stepInstance` selects nothing from the step and is pruned from the SQL, taking the step's lock
+with it.
 
 **any rows fetched?** — zero is the steady state: one empty indexed query per interval, and the cycle
 ends.
@@ -201,14 +205,15 @@ likely to break the next one too. See [Retry](#retry) for the backoff itself.
 
 Three properties make this safe without any coordination machinery:
 
-**The row lock is what reserves the row.**
-`FOR UPDATE SKIP LOCKED` means a row locked by one replica is *invisible* to the others rather than
-contended, so every replica can poll the same table concurrently. There is no lease table, no
+**The row lock is what reserves the row — and, since the fetch locks it too, the step.**
+`FOR UPDATE SKIP LOCKED` means a row (or a step) locked by one replica is *invisible* to the others
+rather than contended, so every replica can poll the same table concurrently. There is no lease table, no
 heartbeat, and no leader election. A replica that dies mid-batch drops its connection, its locks release,
-and the work is immediately available again — no lease expiry to wait out. The lock reserves the row,
-not its step (see above). The trade-off is that the batch's rows, and every step a verdict has written,
-are held for the whole of that transaction, which is why `cce.sla.batch-size` is capped (§7) rather than
-left unbounded.
+and the work is immediately available again — no lease expiry to wait out. Nor can two replicas deadlock
+on steps: the fetch skips what it cannot lock rather than waiting, and the batch's later writes touch only
+steps it already holds. The trade-off is that a step tied to a row in the batch is held for the whole of
+that transaction, whether or not the row ends up writing anything, which is why `cce.sla.batch-size` is
+capped (§7) rather than left unbounded.
 
 **Fetch and apply share one transaction.** Fetching in one transaction and applying in another would
 leave a window where a row is marked taken but not yet acted on, and a crash inside that window makes
@@ -368,12 +373,13 @@ said to have beaten, just as there is none it can breach.
 The applier **never writes `step_status`**. That column belongs to the Matcher Service — see
 [Architecture Overview §4](https://github.com/openphc/cce-common-util/blob/release-2.0.0/docs/architecture-overview.md#4-step-status-and-sla-status).
 
-Nor does it write the step back as it read it. The fetch does not lock the step (§3), so Matcher can
-complete it while the batch runs, and saving the entity would write the completion away: `step_status`
-back to `NOT_STARTED`, `completed_at`, `completed_by_source` and `matched_event_id` cleared. So the
-applier makes each step it judges read-only in the session before setting its `sla_status`, and
-`StepSlaStatusWriter` writes `sla_status` and `updated_at` alone, for the whole batch at once. The
-history row records `step_status` as the fetch read it.
+Nor does it write the step back as it read it. The applier makes each step it judges read-only in the
+session before setting its `sla_status`, and `StepSlaStatusWriter` writes `sla_status` and `updated_at`
+alone, for the whole batch at once. The fetch locks the step (§3), so a full-row write would only write
+back what is there. But when an upgrade to Hibernate 7.4 narrowed that lock to the transition row,
+Matcher could complete a step mid-batch, and the full-row write put it back: `step_status` to
+`NOT_STARTED`, `completed_at`, `completed_by_source` and `matched_event_id` cleared. Writing the one
+column keeps a lost lock from ever doing that again.
 
 Every `sla_status` write is mirrored into `step_instance_history` through the shared
 `StateTransitionHistoryWriter`, in the same transaction. Without it the time-driven half of a step's
@@ -457,13 +463,13 @@ A burst of clinical events cannot delay the SLA sweep, and a large SLA backlog c
 processing.
 
 Replicas are safe to add freely: the fetch-and-apply cycle needs no coordination, and adding an instance
-adds throughput directly. The limiting factor is database contention on `step_sla_state_transition` —
-not anything in the application. Replicas do not coordinate on steps, though: two can judge one step at
-once ([Known issues](known-issues.md), issue 4).
+adds throughput directly. The limiting factor is database contention on `step_sla_state_transition` and,
+since the fetch locks it too, `step_instance` — not anything in the application.
 
 `cce.sla.batch-size` trades transaction length against round trips, and also against how long a batch's
-steps are held from Matcher: a verdict's write locks its step until the batch commits, so a larger batch
-means both a longer hold and more steps held.
+steps are held from Matcher: the fetch locks every step tied to a row in the batch for the whole
+transaction, not just the instant `sla_status` is written, so a larger batch means both a longer hold and
+more steps held.
 
 `SlaTransitionApplier.MAX_BATCH_SIZE` caps this at 100, enforced by refusing to start above it. Measured
 end to end on a 20-million-row `step_instance` table, batches of 250–350 rows reliably finished under the
@@ -473,8 +479,8 @@ and above was over 5 seconds more often than not. The fetch itself stays in sing
 regardless of table size — the cost is the apply loop, a single Hibernate session accumulating dirty
 state across the whole batch, which is why it does not scale smoothly with batch size. 100 sits well
 below where this starts, with margin for the variance observed. Raising it without re-measuring on
-production-scale hardware risks holding the steps a batch has written, and blocking Matcher's writes to
-those steps, for several seconds per batch.
+production-scale hardware risks holding `step_instance` locks, and blocking Matcher's writes to those
+steps, for several seconds per batch.
 
 ### Connections
 

@@ -1,8 +1,7 @@
 # Known Issues — Step SLA Service
 
-Known limits of this service, and one in the Matcher Service that comes from the same late-arriving
-events. Issues 1 to 3 are not planned for a fix. Each one says when it happens, what you see, and why it
-stays.
+Known limits of this service that are not planned for a fix, and one in the Matcher Service that comes
+from the same late-arriving events. Each one says when it happens, what you see, and why it stays.
 
 ## 1. A late-arriving event does not change an SLA verdict
 
@@ -95,30 +94,3 @@ work was done, the result is right.
 the later step's event arrives, and the earlier step's clinical time is not known then. Withdrawing a
 violation later was set aside together with issue 1, because both would let a recorded deviation be
 taken back.
-
-## 4. Two replicas can judge one step at once
-
-**What happens.** A replica locks the transition rows it fetches, but not their steps: on PostgreSQL,
-Hibernate 7 emits `... for no key update of ssst1_0 skip locked`, which locks `step_sla_state_transition`
-only. A step has up to three rows. When two of them are due in the same cycle, two replicas can each
-take one and judge the step at once. Each checks the step's `sla_status` as it read it, so the
-forward-only rule holds within each replica, not across them. The verdict committed last stands.
-
-**Example.**
-
-- A step's due date is Monday. Its missed date is Wednesday. The service is stopped from Sunday to
-  Thursday.
-- On Thursday both rows are due. Replica A takes the due-date row, replica B the missed-date row. Both
-  read an empty `sla_status`.
-- B writes `MISSED` and commits. A then writes `OVERDUE` and commits. The step ends `OVERDUE`.
-- Both deviations, `OVERDUE` and `MISSED`, are recorded, as they would be with one replica.
-
-**When it happens.** Only with more than one replica, and only when two rows of one step are due in the
-same cycle: mostly a backlog after the service was stopped, when both thresholds of a step have passed.
-
-**What you see.** A step whose `sla_status` is `OVERDUE`, with a `MISSED` deviation, and a `MISSED` row
-before the `OVERDUE` one in `step_instance_history`.
-
-**Why it stays.** The fix is to lock the step as well as its row, so that a replica skips a row whose step
-another replica holds: for example, a fetch with `FOR NO KEY UPDATE OF` both tables. It is not made yet.
-Running one replica avoids the issue.

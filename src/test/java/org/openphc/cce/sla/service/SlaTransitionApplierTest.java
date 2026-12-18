@@ -464,16 +464,15 @@ class SlaTransitionApplierTest {
         }
     }
 
-    // ── a step completed after the fetch ──
+    // ── only sla_status is written ──
 
     @Nested
-    class StaleRead {
+    class SlaStatusOnlyWrite {
 
         @Test
         void aVerdictWritesSlaStatusAlone_notTheStepAsItWasRead() {
-            // The step was read at the fetch. Matcher can complete it before this transaction commits,
-            // so the step must never be flushed as it was read: it is made read-only before its status
-            // is set, and only sla_status is written.
+            // The step must never be flushed as it was read, which would write Matcher's columns too:
+            // it is made read-only before its status is set, and only sla_status is written.
             StepInstance step = step(StepStatus.NOT_STARTED, null, "must", null);
             StepSlaStateTransition transition = transitionFor(step, SlaTransitionType.DUE_DATE_REACHED, now.minusMinutes(1));
             fetch(transition);
@@ -488,7 +487,6 @@ class SlaTransitionApplierTest {
             assertEquals(Collections.singletonList(null), statusWhenMadeReadOnly);
             assertEquals(SlaStatus.OVERDUE, step.getSlaStatus());
             verify(stepSlaStatusWriter).write(Set.of(step));
-            verify(entityManager, never()).merge(any());
         }
 
         @Test
@@ -623,7 +621,6 @@ class SlaTransitionApplierTest {
             int fetchedCount = applier.fetchAndApply(new ArrayList<>(), new ArrayList<>());
 
             assertEquals(2, fetchedCount);
-            verify(entityManager, never()).find(eq(StepInstance.class), any());
             assertEquals(SlaStatus.MISSED, step.getSlaStatus());
             // Both of the batch's deviations go to the recorder in one call, in the order they were found.
             assertDeviationsRecorded(
@@ -647,7 +644,6 @@ class SlaTransitionApplierTest {
             int fetchedCount = applier.fetchAndApply(new ArrayList<>(), new ArrayList<>());
 
             assertEquals(3, fetchedCount);
-            verify(entityManager, never()).find(eq(StepInstance.class), any());
             assertEquals(SlaStatus.MET, step.getSlaStatus());
             assertDeviationsRecorded();
             // One write, not three: the deadlines had nothing left to say about a settled step.

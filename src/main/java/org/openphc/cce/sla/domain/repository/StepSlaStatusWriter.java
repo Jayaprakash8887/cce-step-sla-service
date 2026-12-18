@@ -12,11 +12,13 @@ import java.util.Collection;
  * The evaluator's one write to {@code step_instance}: each judged step's {@code sla_status}, and nothing
  * else of the row.
  *
- * <p>The step is read when its row is fetched, and the fetch does not lock it, so Matcher can complete
- * it before the evaluator's transaction commits. Saving the entity would write every column back as it
- * was read and undo that completion: {@code step_status} back to {@code NOT_STARTED}, and
- * {@code completed_at}, {@code completed_by_source} and {@code matched_event_id} cleared. This update
- * leaves Matcher's columns as Matcher left them.
+ * <p>The fetch locks the step, so Matcher cannot change it while the batch runs, and saving the entity
+ * would write back what is already there. This writes only the column the service owns all the same.
+ * When an upgrade to Hibernate 7.4 narrowed the fetch's lock to the transition row, the entity save
+ * wrote every column back as it was read and undid completions Matcher committed in the meantime:
+ * {@code step_status} back to {@code NOT_STARTED}, and {@code completed_at},
+ * {@code completed_by_source} and {@code matched_event_id} cleared. This update cannot do that, lock or
+ * no lock.
  *
  * <p>The whole batch's verdicts go out as one JDBC batch, as the entity's dirty-checked update did,
  * inside the applier's transaction (the JPA transaction manager shares its connection with
