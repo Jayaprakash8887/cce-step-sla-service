@@ -8,12 +8,13 @@ import org.openphc.cce.common.entity.StepSlaStateTransition;
 import org.openphc.cce.common.enums.SlaStatus;
 import org.openphc.cce.common.enums.SlaTransitionType;
 import org.openphc.cce.common.enums.StepStatus;
-import org.openphc.cce.common.repository.StepInstanceRepository;
 import org.openphc.cce.common.support.RequiredBehavior;
 import org.openphc.cce.common.deviation.DeviationRecorder;
 import org.openphc.cce.common.deviation.DeviationRecorder.PendingDeviation;
 import org.openphc.cce.common.history.StateTransitionHistoryWriter;
+import jakarta.persistence.EntityManager;
 import org.openphc.cce.sla.domain.repository.SlaTransitionFetchRepository;
+import org.openphc.cce.sla.domain.repository.StepSlaStatusRepository;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
@@ -123,7 +124,8 @@ import java.util.UUID;
  * only the same thing at the due date.
  *
  * <p>{@code step_status} is never written here. Crossing a deadline says nothing about whether the event
- * arrived.
+ * arrived. Nor is it written back: a verdict updates {@code sla_status} alone, so a completion Matcher
+ * commits after the fetch is kept (see {@link #writeSlaStatus}).
  *
  * <p>Nothing in the table turns on <em>when</em> a row is applied, which is what makes fetching a
  * completed step's rows early safe: the same columns decide the outcome whether the row is applied at
@@ -159,7 +161,8 @@ public class SlaTransitionApplier {
     private static final int MAX_BATCH_SIZE = 100;
 
     private final SlaTransitionFetchRepository transitionRepository;
-    private final StepInstanceRepository stepInstanceRepository;
+    private final StepSlaStatusRepository stepSlaStatusRepository;
+    private final EntityManager entityManager;
     private final DeviationRecorder deviationRecorder;
     private final StateTransitionHistoryWriter stateTransitionHistoryWriter;
     private final String instanceId;
@@ -169,7 +172,8 @@ public class SlaTransitionApplier {
     private final Counter skippedCounter;
 
     public SlaTransitionApplier(SlaTransitionFetchRepository transitionRepository,
-                                StepInstanceRepository stepInstanceRepository,
+                                StepSlaStatusRepository stepSlaStatusRepository,
+                                EntityManager entityManager,
                                 DeviationRecorder deviationRecorder,
                                 StateTransitionHistoryWriter stateTransitionHistoryWriter,
                                 @Value("${cce.sla.instance-id:${HOSTNAME:local}}") String instanceId,
@@ -184,7 +188,8 @@ public class SlaTransitionApplier {
                             .formatted(batchSize, MAX_BATCH_SIZE));
         }
         this.transitionRepository = transitionRepository;
-        this.stepInstanceRepository = stepInstanceRepository;
+        this.stepSlaStatusRepository = stepSlaStatusRepository;
+        this.entityManager = entityManager;
         this.deviationRecorder = deviationRecorder;
         this.stateTransitionHistoryWriter = stateTransitionHistoryWriter;
         this.instanceId = instanceId;
@@ -352,6 +357,15 @@ public class SlaTransitionApplier {
      * {@code FOR UPDATE} for the whole batch — no other replica can be concurrently reading or writing
      * it. Do not call this method, or read a step loaded outside that fetch, without that lock in place.
      *
+     * <p>Only {@code sla_status} (and {@code updated_at}) is written, never the step as it was read. The
+     * step was read at the fetch, and Matcher can complete it before this transaction commits: on
+     * PostgreSQL, Hibernate 7 locks the transition row only ({@code for no key update of} the transition's
+     * alias), so Matcher's update of the step does not wait. Writing the whole row back would undo that
+     * completion. The step is then refreshed, so the history row, the
+     * deviation and the batch's later rows for the same step see the row as it now stands, a completion
+     * that landed meanwhile included. Nothing of the step is changed in memory, so the session has
+     * nothing of its own to flush.
+     *
      * @return whether the status was written
      */
     private boolean writeSlaStatus(StepInstance step, SlaStatus newStatus) {
@@ -361,10 +375,10 @@ public class SlaTransitionApplier {
             return false;
         }
 
-        step.setSlaStatus(newStatus);
-        stepInstanceRepository.save(step);
-        stateTransitionHistoryWriter.recordStepInstanceTransition(
-                step, OffsetDateTime.now(ZoneOffset.UTC));
+        OffsetDateTime writtenAt = OffsetDateTime.now(ZoneOffset.UTC);
+        stepSlaStatusRepository.updateSlaStatus(step.getId(), newStatus, writtenAt);
+        entityManager.refresh(step);
+        stateTransitionHistoryWriter.recordStepInstanceTransition(step, writtenAt);
         appliedCounter.increment();
 
         log.info("Step {} (actionId={}) SLA {} -> {}",

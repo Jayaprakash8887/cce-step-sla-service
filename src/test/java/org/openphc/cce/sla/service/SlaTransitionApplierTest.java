@@ -15,17 +15,20 @@ import org.openphc.cce.common.enums.DeviationType;
 import org.openphc.cce.common.enums.SlaStatus;
 import org.openphc.cce.common.enums.SlaTransitionType;
 import org.openphc.cce.common.enums.StepStatus;
-import org.openphc.cce.common.repository.StepInstanceRepository;
 import org.openphc.cce.common.deviation.DeviationRecorder;
 import org.openphc.cce.common.deviation.DeviationRecorder.PendingDeviation;
 import org.openphc.cce.common.history.StateTransitionHistoryWriter;
+import jakarta.persistence.EntityManager;
 import org.openphc.cce.sla.domain.repository.SlaTransitionFetchRepository;
+import org.openphc.cce.sla.domain.repository.StepSlaStatusRepository;
 import org.springframework.data.domain.Limit;
 
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -41,18 +44,31 @@ import static org.mockito.Mockito.*;
 class SlaTransitionApplierTest {
 
     @Mock private SlaTransitionFetchRepository transitionRepository;
-    @Mock private StepInstanceRepository stepInstanceRepository;
+    @Mock private StepSlaStatusRepository stepSlaStatusRepository;
+    @Mock private EntityManager entityManager;
     @Mock private DeviationRecorder deviationRecorder;
     @Mock private StateTransitionHistoryWriter stateTransitionHistoryWriter;
 
     private SlaTransitionApplier applier;
     private final OffsetDateTime now = OffsetDateTime.now(ZoneOffset.UTC);
 
+    /** The database's sla_status per step, as the applier's update leaves it and a refresh reads it. */
+    private final Map<UUID, SlaStatus> writtenSlaStatus = new HashMap<>();
+
     @BeforeEach
     void setUp() {
-        applier = new SlaTransitionApplier(transitionRepository, stepInstanceRepository,
+        applier = new SlaTransitionApplier(transitionRepository, stepSlaStatusRepository, entityManager,
                 deviationRecorder, stateTransitionHistoryWriter,
                 "test-instance", 100, 3600, new SimpleMeterRegistry());
+        lenient().when(stepSlaStatusRepository.updateSlaStatus(any(), any(), any())).thenAnswer(call -> {
+            writtenSlaStatus.put(call.getArgument(0), call.getArgument(1));
+            return 1;
+        });
+        lenient().doAnswer(call -> {
+            StepInstance step = call.getArgument(0);
+            step.setSlaStatus(writtenSlaStatus.get(step.getId()));
+            return null;
+        }).when(entityManager).refresh(any(StepInstance.class));
     }
 
     // ── the work never arrived ──
@@ -451,9 +467,56 @@ class SlaTransitionApplierTest {
         }
 
         private SlaTransitionApplier applierWithBatchSize(int batchSize) {
-            return new SlaTransitionApplier(transitionRepository, stepInstanceRepository,
+            return new SlaTransitionApplier(transitionRepository, stepSlaStatusRepository, entityManager,
                     deviationRecorder, stateTransitionHistoryWriter,
                     "test-instance", batchSize, 3600, new SimpleMeterRegistry());
+        }
+    }
+
+    // ── a step completed after the fetch ──
+
+    @Nested
+    class StaleRead {
+
+        @Test
+        void aVerdictWritesSlaStatusAlone_notTheStepAsItWasRead() {
+            // The step was read at the fetch. Matcher can complete it before this transaction commits,
+            // so writing the whole row back would undo the completion. Only sla_status is written.
+            StepInstance step = step(StepStatus.NOT_STARTED, null, "must", null);
+            StepSlaStateTransition transition = transitionFor(step, SlaTransitionType.DUE_DATE_REACHED, now.minusMinutes(1));
+            fetch(transition);
+
+            applier.fetchAndApply(new ArrayList<>(), new ArrayList<>());
+
+            verify(stepSlaStatusRepository).updateSlaStatus(eq(step.getId()), eq(SlaStatus.OVERDUE), any(OffsetDateTime.class));
+            verify(entityManager).refresh(step);
+            verify(entityManager, never()).merge(any());
+            verifyNoMoreInteractions(stepSlaStatusRepository);
+        }
+
+        @Test
+        void aCompletionThatLandedAfterTheFetchIsWhatTheHistoryRecords() {
+            // The refresh after the write reads the row as it now stands: Matcher's completion, and
+            // this service's verdict on it.
+            StepInstance step = step(StepStatus.NOT_STARTED, null, "must", null);
+            StepSlaStateTransition transition = transitionFor(step, SlaTransitionType.DUE_DATE_REACHED, now.minusMinutes(1));
+            fetch(transition);
+            doAnswer(call -> {
+                step.setStepStatus(StepStatus.COMPLETED);
+                step.setCompletedAt(now);
+                step.setSlaStatus(writtenSlaStatus.get(step.getId()));
+                return null;
+            }).when(entityManager).refresh(step);
+            List<String> recorded = new ArrayList<>();
+            doAnswer(call -> {
+                StepInstance written = call.getArgument(0);
+                recorded.add(written.getStepStatus() + " " + written.getSlaStatus());
+                return null;
+            }).when(stateTransitionHistoryWriter).recordStepInstanceTransition(any(), any());
+
+            applier.fetchAndApply(new ArrayList<>(), new ArrayList<>());
+
+            assertEquals(List.of("COMPLETED OVERDUE"), recorded);
         }
     }
 
@@ -473,7 +536,7 @@ class SlaTransitionApplierTest {
             applier.fetchAndApply(new ArrayList<>(), new ArrayList<>());
 
             assertEquals(SlaStatus.MISSED, step.getSlaStatus());
-            verify(stepInstanceRepository, never()).save(any());
+            verify(stepSlaStatusRepository, never()).updateSlaStatus(any(), any(), any());
             assertTrue(transition.isProcessed());
         }
 
@@ -488,7 +551,7 @@ class SlaTransitionApplierTest {
             applier.fetchAndApply(new ArrayList<>(), new ArrayList<>());
 
             assertEquals(SlaStatus.OVERDUE, step.getSlaStatus());
-            verify(stepInstanceRepository, never()).save(any());
+            verify(stepSlaStatusRepository, never()).updateSlaStatus(any(), any(), any());
         }
 
         @Test
@@ -563,8 +626,7 @@ class SlaTransitionApplierTest {
             int fetchedCount = applier.fetchAndApply(new ArrayList<>(), new ArrayList<>());
 
             assertEquals(2, fetchedCount);
-            verify(stepInstanceRepository, never()).findAllById(anyIterable());
-            verify(stepInstanceRepository, never()).findById(any());
+            verify(entityManager, never()).find(eq(StepInstance.class), any());
             assertEquals(SlaStatus.MISSED, step.getSlaStatus());
             // Both of the batch's deviations go to the recorder in one call, in the order they were found.
             assertDeviationsRecorded(
@@ -588,7 +650,7 @@ class SlaTransitionApplierTest {
             int fetchedCount = applier.fetchAndApply(new ArrayList<>(), new ArrayList<>());
 
             assertEquals(3, fetchedCount);
-            verify(stepInstanceRepository, never()).findAllById(anyIterable());
+            verify(entityManager, never()).find(eq(StepInstance.class), any());
             assertEquals(SlaStatus.MET, step.getSlaStatus());
             assertDeviationsRecorded();
             // One write, not three: the deadlines had nothing left to say about a settled step.
