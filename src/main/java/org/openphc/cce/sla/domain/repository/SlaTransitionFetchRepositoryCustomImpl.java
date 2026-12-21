@@ -52,7 +52,8 @@ class SlaTransitionFetchRepositoryCustomImpl implements SlaTransitionFetchReposi
      * kept from Matcher, for as long as that replica's batch transaction runs; see
      * {@link org.openphc.cce.sla.service.SlaTransitionApplier}'s {@code MAX_BATCH_SIZE}, which bounds it.
      *
-     * <p>Hibernate 7.4 locks only the root entity's table unless told otherwise: with {@code @Lock} on a
+     * <p>Hibernate 6 locked every table the query fetched. Hibernate 7, which came with the upgrade to
+     * Spring Boot 4, locks only the root entity's table unless told otherwise: with {@code @Lock} on a
      * {@code @Query}, this fetch emitted {@code for no key update of ssst1_0} and the step went unlocked.
      * JPA 3.2's {@code PessimisticLockScope} has no setting for fetched joins, and neither the
      * {@code jakarta.persistence.lock.scope} hint nor {@code EXTENDED} changes the SQL. Only

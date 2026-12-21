@@ -39,9 +39,10 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
  * The fetch's locks, against PostgreSQL.
  *
  * <p>The fetch must lock each row's step as well as the row ({@link SlaTransitionFetchRepositoryCustomImpl}).
- * Hibernate 7.4 stopped doing so for a {@code @Query} with {@code @Lock}, and no unit test noticed, since
- * the lock exists only in the SQL. So these tests hold a batch's transaction open and act on its step from
- * another connection: Matcher completing it, and a second replica fetching its other row.
+ * Hibernate 7, which came with Spring Boot 4, stopped doing so for a {@code @Query} with {@code @Lock}, and
+ * no unit test noticed, since the lock exists only in the SQL. So these tests hold a batch's transaction
+ * open and act on its step from another connection: Matcher completing it, and a second replica fetching
+ * its other row.
  *
  * <p>The schema is generated from the entities: what is under test is the locking, not the owning
  * services' migrations. The batch size is 1, so a batch takes one row of a step and leaves the other.

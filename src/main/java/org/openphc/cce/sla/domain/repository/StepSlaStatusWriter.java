@@ -14,9 +14,9 @@ import java.util.Collection;
  *
  * <p>The fetch locks the step, so Matcher cannot change it while the batch runs, and saving the entity
  * would write back what is already there. This writes only the column the service owns all the same.
- * When an upgrade to Hibernate 7.4 narrowed the fetch's lock to the transition row, the entity save
- * wrote every column back as it was read and undid completions Matcher committed in the meantime:
- * {@code step_status} back to {@code NOT_STARTED}, and {@code completed_at},
+ * When the upgrade to Spring Boot 4 (Hibernate 7) narrowed the fetch's lock to the transition row, the
+ * entity save wrote every column back as it was read and undid completions Matcher committed in the
+ * meantime: {@code step_status} back to {@code NOT_STARTED}, and {@code completed_at},
  * {@code completed_by_source} and {@code matched_event_id} cleared. This update cannot do that, lock or
  * no lock.
  *

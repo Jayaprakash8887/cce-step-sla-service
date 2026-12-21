@@ -365,12 +365,12 @@ public class SlaTransitionApplier {
      * that fetch, without that lock in place.
      *
      * <p>Only {@code sla_status} (and {@code updated_at}) is written, never the whole step. The service
-     * owns that column and no other, and a full-row write is what undid Matcher's completions when an
-     * upgrade to Hibernate 7.4 quietly narrowed the fetch's lock to the transition row: the step, read
-     * before Matcher completed it, was written back over the completion. So the step is made read-only in
-     * the session before its status is set: Hibernate no longer dirty-checks it, and the new status lives
-     * in memory only, where the history row, the deviation and the batch's later rows for the same step
-     * read it. {@link StepSlaStatusWriter} writes the column itself once the batch has been judged.
+     * owns that column and no other, and a full-row write is what undid Matcher's completions when the
+     * upgrade to Spring Boot 4 (Hibernate 7) quietly narrowed the fetch's lock to the transition row: the
+     * step, read before Matcher completed it, was written back over the completion. So the step is made
+     * read-only in the session before its status is set: Hibernate no longer dirty-checks it, and the new
+     * status lives in memory only, where the history row, the deviation and the batch's later rows for the
+     * same step read it. {@link StepSlaStatusWriter} writes the column itself once the batch has been judged.
      *
      * @return whether the status was written
      */

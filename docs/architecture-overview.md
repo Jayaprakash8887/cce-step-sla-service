@@ -169,7 +169,8 @@ either it or its step is held, and a step is held by exactly one replica for as 
 batch transaction runs. `MAX_BATCH_SIZE` (§7) bounds how long that hold can last. On PostgreSQL the fetch
 emits `... join step_instance si1_0 ... for no key update of ssst1_0,si1_0 skip locked`.
 
-Hibernate 7.4 locks only the root entity's table by default (`for no key update of ssst1_0`), so the
+Hibernate 6 locked every table the query fetched. Hibernate 7, which came with the upgrade to Spring
+Boot 4, locks only the root entity's table by default (`for no key update of ssst1_0`), so the
 fetch is written by hand rather than as a `@Query`, to ask for `Locking.Scope.INCLUDE_FETCHES`, which
 JPA 3.2 has no equivalent for. Hibernate deprecates it for removal in 8.0, where JPA 4's
 `PessimisticLockScope` replaces it; until then `StepLockPostgresTest` checks the lock against PostgreSQL.
@@ -376,10 +377,10 @@ The applier **never writes `step_status`**. That column belongs to the Matcher S
 Nor does it write the step back as it read it. The applier makes each step it judges read-only in the
 session before setting its `sla_status`, and `StepSlaStatusWriter` writes `sla_status` and `updated_at`
 alone, for the whole batch at once. The fetch locks the step (§3), so a full-row write would only write
-back what is there. But when an upgrade to Hibernate 7.4 narrowed that lock to the transition row,
-Matcher could complete a step mid-batch, and the full-row write put it back: `step_status` to
-`NOT_STARTED`, `completed_at`, `completed_by_source` and `matched_event_id` cleared. Writing the one
-column keeps a lost lock from ever doing that again.
+back what is there. But when the upgrade to Spring Boot 4 (Hibernate 7) narrowed that lock to the
+transition row, Matcher could complete a step mid-batch, and the full-row write put it back:
+`step_status` to `NOT_STARTED`, `completed_at`, `completed_by_source` and `matched_event_id` cleared.
+Writing the one column keeps a lost lock from ever doing that again.
 
 Every `sla_status` write is mirrored into `step_instance_history` through the shared
 `StateTransitionHistoryWriter`, in the same transaction. Without it the time-driven half of a step's
